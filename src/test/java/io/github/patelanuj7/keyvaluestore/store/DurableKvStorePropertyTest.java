@@ -24,6 +24,9 @@ class DurableKvStorePropertyTest {
 
   private static final StoreOptions OPTIONS = StoreOptions.builder().walSegmentBytes(1024).build();
 
+  private static final StoreOptions BATCH_OPTIONS =
+      StoreOptions.builder().walSegmentBytes(1024).fsyncMode(FsyncMode.BATCH).build();
+
   /** Close the store and open it again from disk. */
   record Reopen() {}
 
@@ -43,9 +46,19 @@ class DurableKvStorePropertyTest {
   @Property(tries = 60)
   void matchesAHashMapAcrossSnapshotsAndReopens(@ForAll @From("steps") List<Object> steps)
       throws Exception {
+    check(steps, OPTIONS);
+  }
+
+  @Property(tries = 30)
+  void groupCommitMatchesAHashMapAcrossSnapshotsAndReopens(
+      @ForAll @From("steps") List<Object> steps) throws Exception {
+    check(steps, BATCH_OPTIONS);
+  }
+
+  private static void check(List<Object> steps, StoreOptions options) throws Exception {
     Path dir = Files.createTempDirectory("kvprop-");
     Map<String, byte[]> model = new HashMap<>();
-    DurableKvStore store = DurableKvStore.open(dir, OPTIONS);
+    DurableKvStore store = DurableKvStore.open(dir, options);
     try {
       for (Object step : steps) {
         if (step instanceof Snapshot) {
@@ -53,14 +66,14 @@ class DurableKvStorePropertyTest {
           KvStoreModel.assertSameContents(store, model);
         } else if (step instanceof Reopen) {
           store.close();
-          store = DurableKvStore.open(dir, OPTIONS);
+          store = DurableKvStore.open(dir, options);
           KvStoreModel.assertSameContents(store, model);
         } else {
           KvStoreModel.applyAndCheck(store, model, (KvStoreModel.Op) step);
         }
       }
       store.close();
-      store = DurableKvStore.open(dir, OPTIONS);
+      store = DurableKvStore.open(dir, options);
       KvStoreModel.assertSameContents(store, model);
     } finally {
       store.close();

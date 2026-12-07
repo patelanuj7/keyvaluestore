@@ -27,7 +27,6 @@ public final class WalWriter implements Closeable {
   private final Path dir;
   private final long segmentBytes;
   private final CrashPoints crashPoints;
-  private final boolean forceEachAppend;
 
   /**
    * Records appended but not yet written to the file, in the deliberately broken buffered mode
@@ -41,11 +40,10 @@ public final class WalWriter implements Closeable {
   private boolean segmentHasRecords;
   private long closedSegmentsBytes;
 
-  private WalWriter(Path dir, long segmentBytes, CrashPoints crashPoints, boolean forceEachAppend) {
+  private WalWriter(Path dir, long segmentBytes, CrashPoints crashPoints) {
     this.dir = dir;
     this.segmentBytes = segmentBytes;
     this.crashPoints = crashPoints;
-    this.forceEachAppend = forceEachAppend;
   }
 
   /**
@@ -58,29 +56,22 @@ public final class WalWriter implements Closeable {
   public static WalWriter open(
       Path dir, long segmentBytes, Existing last, long nextSeq, long otherSegmentsBytes)
       throws IOException {
-    return open(dir, segmentBytes, last, nextSeq, otherSegmentsBytes, CrashPoints.NONE, true);
+    return open(dir, segmentBytes, last, nextSeq, otherSegmentsBytes, CrashPoints.NONE);
   }
 
-  /**
-   * As {@link #open(Path, long, Existing, long, long)}, with crash points for tests and a switch to
-   * turn off the per-append fsync.
-   *
-   * @param forceEachAppend if {@code false}, {@link #append} does not fsync and records are durable
-   *     only after {@link #roll} or {@link #close}; this breaks the durability guarantee
-   */
+  /** As {@link #open(Path, long, Existing, long, long)}, with crash points for tests. */
   public static WalWriter open(
       Path dir,
       long segmentBytes,
       Existing last,
       long nextSeq,
       long otherSegmentsBytes,
-      CrashPoints crashPoints,
-      boolean forceEachAppend)
+      CrashPoints crashPoints)
       throws IOException {
     if (segmentBytes < WalSegmentHeader.BYTES) {
       throw new IllegalArgumentException("segment size too small: " + segmentBytes);
     }
-    WalWriter writer = new WalWriter(dir, segmentBytes, crashPoints, forceEachAppend);
+    WalWriter writer = new WalWriter(dir, segmentBytes, crashPoints);
     writer.closedSegmentsBytes = otherSegmentsBytes;
     if (last == null) {
       writer.createSegment(nextSeq);
@@ -117,6 +108,19 @@ public final class WalWriter implements Closeable {
    * @return the number of bytes appended
    */
   public int append(WalRecord record) throws IOException {
+    int length = write(record);
+    sync();
+    return length;
+  }
+
+  /**
+   * Appends {@code record} <em>without</em> forcing it to disk: it is durable only after a later
+   * {@link #sync}, {@link #roll} or {@link #close}. Group commit uses this to write a batch of
+   * records and then pay for a single fsync. If this throws, the writer must not be used again.
+   *
+   * @return the number of bytes appended
+   */
+  public int write(WalRecord record) throws IOException {
     ByteBuffer buf = WalRecordCodec.encode(record);
     if (segmentHasRecords && position + buf.remaining() > segmentBytes) {
       roll(record.seq());
@@ -132,12 +136,24 @@ public final class WalWriter implements Closeable {
       return length;
     }
     writeFully(buf, position);
-    if (forceEachAppend) {
-      channel.force(false);
-    }
     position += length;
     segmentHasRecords = true;
     return length;
+  }
+
+  /**
+   * Forces every record written so far to stable storage with {@code FileChannel.force(false)},
+   * which is {@code fdatasync} on Linux: the data and the file size, which is all a reader needs,
+   * but not other metadata such as the modification time. Records written before a {@link #roll}
+   * were already forced by it.
+   *
+   * <p>In the deliberately broken buffered mode this does nothing, so writes stay at risk.
+   */
+  public void sync() throws IOException {
+    if (unsafePending != null) {
+      return;
+    }
+    channel.force(false);
   }
 
   /**

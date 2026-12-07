@@ -14,7 +14,9 @@ import java.io.IOException;
 import java.lang.System.Logger.Level;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -48,12 +50,15 @@ import java.util.concurrent.locks.ReentrantLock;
  *
  * <h2>Concurrency</h2>
  *
- * <p>One {@link ReentrantLock} serializes writers. Under the lock a writer assigns the next seq,
- * appends and fsyncs the record, applies it to the map, and releases the lock. Because the map is
- * updated only after the fsync, the second guarantee holds without readers taking any lock: {@link
- * #get} reads the {@link ConcurrentHashMap} directly. Holding the lock across the fsync limits
- * write throughput to one fsync per write; group commit (batching several writes per fsync) is the
- * planned fix.
+ * <p>Every write goes through one commit path that runs under a {@link ReentrantLock}: assign the
+ * next seqs, write the records, fsync the WAL <em>once</em>, apply the records to the map, release
+ * the lock. Because the map is updated only after the fsync, the second guarantee holds without
+ * readers taking any lock: {@link #get} reads the {@link ConcurrentHashMap} directly.
+ *
+ * <p>With {@link FsyncMode#ALWAYS} each writer runs that path itself for its single write, so
+ * throughput is capped at one fsync per write. With {@link FsyncMode#BATCH} writers hand their
+ * write to a {@link GroupCommitter} thread, which commits everything that queued up during the
+ * previous fsync as one batch, and wake up when their batch is durable.
  *
  * <h2>Snapshots</h2>
  *
@@ -79,6 +84,10 @@ public final class DurableKvStore implements KvStore {
   private final AtomicBoolean autoSnapshotQueued = new AtomicBoolean();
   private final AtomicBoolean closing = new AtomicBoolean();
   private final AtomicLong snapshotsTaken = new AtomicLong();
+  private final AtomicLong walSyncs = new AtomicLong();
+
+  /** The group-commit thread in {@link FsyncMode#BATCH}, {@code null} otherwise. */
+  private final GroupCommitter committer;
 
   /** Seq of the last durable write. Written under {@link #writeLock}. */
   private volatile long lastSeq;
@@ -116,7 +125,20 @@ public final class DurableKvStore implements KvStore {
               t.setDaemon(true);
               return t;
             });
+    this.committer =
+        options.fsyncMode() == FsyncMode.BATCH ? new GroupCommitter(this::commit) : null;
   }
+
+  /** A write waiting to be committed. */
+  sealed interface Write {
+    String key();
+  }
+
+  /** Sets {@code key} to {@code value}; the value must not be mutated afterwards. */
+  record Put(String key, byte[] value) implements Write {}
+
+  /** Deletes {@code key} if it exists. */
+  record Remove(String key) implements Write {}
 
   /**
    * Opens the store in {@code dir}, creating the directory if needed and recovering any existing
@@ -144,8 +166,7 @@ public final class DurableKvStore implements KvStore {
               recovered.newestSegment(),
               recovered.lastSeq() + 1,
               recovered.olderSegmentsBytes(),
-              options.crashPoints(),
-              options.fsyncMode() == FsyncMode.ALWAYS);
+              options.crashPoints());
       if (options.unsafeBufferedWal()) {
         wal.enableUnsafeBuffering();
         LOG.log(
@@ -154,11 +175,9 @@ public final class DurableKvStore implements KvStore {
                 + " lost on a crash. This mode exists only to test the crash harness.");
       }
       LOG.log(Level.INFO, "{0}: {1}", absolute, recovered.report());
-      if (options.fsyncMode() != FsyncMode.ALWAYS) {
+      if (options.fsyncMode() == FsyncMode.NEVER) {
         LOG.log(
-            Level.WARNING,
-            "fsync mode is {0}: acknowledged writes can be lost on power failure",
-            options.fsyncMode());
+            Level.WARNING, "fsync mode is NEVER: acknowledged writes can be lost on power failure");
       }
       return new DurableKvStore(absolute, options, lock, map, wal, recovered);
     } catch (IOException | RuntimeException e) {
@@ -183,44 +202,94 @@ public final class DurableKvStore implements KvStore {
   }
 
   /**
-   * {@inheritDoc} Returns only after the write is durable on disk (with {@link FsyncMode#ALWAYS}).
+   * {@inheritDoc} Returns only after the write is durable on disk (with {@link FsyncMode#ALWAYS} or
+   * {@link FsyncMode#BATCH}).
    */
   @Override
   public void set(String key, byte[] value) {
     KeyValueLimits.validateKey(key);
     options.limits().validateValue(value);
-    byte[] copy = value.clone();
-    writeLock.lock();
-    try {
-      ensureWritable();
-      long seq = lastSeq + 1;
-      append(WalRecord.set(seq, key, copy));
-      map.put(key, copy);
-      lastSeq = seq;
-    } finally {
-      writeLock.unlock();
-    }
+    submit(new Put(key, value.clone()));
   }
 
   /**
-   * {@inheritDoc} Returns only after the delete is durable on disk (with {@link FsyncMode#ALWAYS}).
-   * Deleting a key that does not exist writes nothing to the log.
+   * {@inheritDoc} Returns only after the delete is durable on disk (with {@link FsyncMode#ALWAYS}
+   * or {@link FsyncMode#BATCH}). Deleting a key that does not exist writes nothing to the log.
    */
   @Override
   public boolean delete(String key) {
     KeyValueLimits.validateKey(key);
+    return submit(new Remove(key));
+  }
+
+  private boolean submit(Write write) {
+    ensureWritable();
+    if (committer != null) {
+      return committer.submit(write);
+    }
+    return commit(List.of(write))[0];
+  }
+
+  /**
+   * Commits {@code writes} in order as one atomic unit: logs them, forces the WAL once, and only
+   * then applies them to the map. Either every write in the batch is acknowledged or, if the WAL
+   * fails, none is and the store fails.
+   *
+   * @return for each write, {@code true} if it changed the store (a delete of a missing key does
+   *     not, and is not logged)
+   */
+  private boolean[] commit(List<Write> writes) {
+    boolean[] results = new boolean[writes.size()];
     writeLock.lock();
     try {
       ensureWritable();
-      // Writers are serialized, so the key's presence cannot change before we log the delete.
-      if (!map.containsKey(key)) {
-        return false;
+      // The batch's own effects, so that "SET k; DEL k" in one batch sees k as present.
+      Map<String, Boolean> present = new HashMap<>();
+      List<WalRecord> records = new ArrayList<>(writes.size());
+      long seq = lastSeq;
+      for (int i = 0; i < writes.size(); i++) {
+        Write write = writes.get(i);
+        switch (write) {
+          case Put put -> {
+            records.add(WalRecord.set(++seq, put.key(), put.value()));
+            present.put(put.key(), true);
+            results[i] = true;
+          }
+          case Remove remove -> {
+            // Writers are serialized, so presence cannot change before the delete is logged.
+            if (present.getOrDefault(remove.key(), map.containsKey(remove.key()))) {
+              records.add(WalRecord.delete(++seq, remove.key()));
+              present.put(remove.key(), false);
+              results[i] = true;
+            }
+          }
+        }
       }
-      long seq = lastSeq + 1;
-      append(WalRecord.delete(seq, key));
-      map.remove(key);
+      if (records.isEmpty()) {
+        return results;
+      }
+      long bytes = 0;
+      try {
+        for (WalRecord record : records) {
+          bytes += wal.write(record);
+        }
+        if (options.fsyncMode() != FsyncMode.NEVER) {
+          wal.sync();
+          walSyncs.incrementAndGet();
+        }
+      } catch (IOException | RuntimeException e) {
+        throw fail("WAL append failed", e);
+      }
+      // Durable: now make the batch visible, in seq order.
+      for (WalRecord record : records) {
+        switch (record.type()) {
+          case SET -> map.put(record.key(), record.value());
+          case DELETE -> map.remove(record.key());
+        }
+      }
       lastSeq = seq;
-      return true;
+      maybeScheduleSnapshot(bytes);
+      return results;
     } finally {
       writeLock.unlock();
     }
@@ -257,6 +326,11 @@ public final class DurableKvStore implements KvStore {
     return lastSnapshotSeq;
   }
 
+  /** WAL fsyncs done for writes since this store was opened; with group commit, one per batch. */
+  public long walSyncs() {
+    return walSyncs.get();
+  }
+
   /** Snapshots written since this store was opened. */
   public long snapshotsTaken() {
     return snapshotsTaken.get();
@@ -291,6 +365,9 @@ public final class DurableKvStore implements KvStore {
     if (!closing.compareAndSet(false, true)) {
       return;
     }
+    if (committer != null) {
+      committer.close(); // commits writes that were already queued
+    }
     closed = true;
     snapshotExecutor.shutdown();
     try {
@@ -314,15 +391,9 @@ public final class DurableKvStore implements KvStore {
     }
   }
 
-  /** Appends under the writer lock and schedules a snapshot if the WAL has grown enough. */
-  private void append(WalRecord record) {
-    int bytes;
-    try {
-      bytes = wal.append(record);
-    } catch (IOException | RuntimeException e) {
-      throw fail("WAL append failed", e);
-    }
-    walBytesSinceSnapshot += bytes;
+  /** Called under the writer lock: schedules a snapshot if the WAL has grown enough. */
+  private void maybeScheduleSnapshot(long bytesAppended) {
+    walBytesSinceSnapshot += bytesAppended;
     long threshold = options.snapshotThresholdBytes();
     if (threshold > 0
         && walBytesSinceSnapshot >= threshold

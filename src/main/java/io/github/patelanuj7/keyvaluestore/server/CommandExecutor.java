@@ -56,12 +56,13 @@ final class CommandExecutor {
 
   private String stats() {
     var recovery = store.recoveryReport();
-    return ("keys=%d seq=%d wal_bytes=%d snapshot_seq=%d snapshots=%d recovery_ms=%d"
+    return ("keys=%d seq=%d wal_bytes=%d wal_syncs=%d snapshot_seq=%d snapshots=%d recovery_ms=%d"
             + " recovery_snapshot_seq=%d recovery_records=%d recovery_truncated_bytes=%d %s")
         .formatted(
             store.size(),
             store.lastSeq(),
             store.walBytes(),
+            store.walSyncs(),
             store.lastSnapshotSeq(),
             store.snapshotsTaken(),
             recovery.duration().toMillis(),

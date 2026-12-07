@@ -51,6 +51,7 @@ the frame. Binary or multi-line values would need a length-prefixed variant
 | `keys` | keys currently stored |
 | `seq` | sequence number of the last durable write |
 | `wal_bytes` | size of the WAL segments on disk |
+| `wal_syncs` | WAL fsyncs for writes since startup; with `--fsync=batch`, writes divided by syncs is the mean batch size |
 | `snapshot_seq` | last seq covered by the newest snapshot |
 | `snapshots` | snapshots written since the server started |
 | `recovery_ms` | time the last startup spent recovering |

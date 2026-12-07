@@ -28,7 +28,8 @@ public final class Main {
         --threads=N                   worker threads = max concurrent connections (default 64)
         --queue=N                     connections that may wait for a worker (default 0)
         --idle-timeout-ms=N           close connections idle this long (default 300000)
-        --fsync=always|never          fsync each write (default always; never = benchmarks only)
+        --fsync=always|batch|never    always: one fsync per write (default); batch: group
+                                      commit, same guarantees; never: benchmarks only
         --snapshot-threshold-bytes=N  WAL growth that triggers a snapshot (default 67108864, 0 = off)
         --wal-segment-bytes=N         WAL segment size (default 67108864)
         --unsafe-buffered-wal         DELIBERATELY BROKEN: ack writes before they reach the WAL.
@@ -73,11 +74,9 @@ public final class Main {
             .withQueueCapacity((int) longFlag(flags, "queue", 0))
             .withIdleTimeout(Duration.ofMillis(longFlag(flags, "idle-timeout-ms", 300_000)));
 
-    if (fsync != FsyncMode.ALWAYS) {
+    if (fsync == FsyncMode.NEVER) {
       System.err.println(
-          "WARNING: --fsync="
-              + fsync.name().toLowerCase(java.util.Locale.ROOT)
-              + " acknowledges writes before they are on disk. A power loss or OS crash WILL lose"
+          "WARNING: --fsync=never acknowledges writes before they are on disk. A power loss or OS crash WILL lose"
               + " acknowledged writes. Use this for benchmarks only.");
     }
 
