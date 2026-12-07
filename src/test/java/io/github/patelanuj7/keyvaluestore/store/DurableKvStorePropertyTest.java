@@ -15,8 +15,10 @@ import net.jqwik.api.Provide;
 import net.jqwik.api.Tuple;
 
 /**
- * Model-based test of the durable store: random operations interleaved with clean reopens, checked
- * against a {@link HashMap} at every step. Small segments make rollover happen constantly.
+ * Model-based test of the durable store: random operations interleaved with snapshots and clean
+ * reopens, checked against a {@link HashMap} at every step. Small segments make rollover happen
+ * constantly, and a small automatic snapshot threshold adds background snapshots on top of the
+ * explicit ones.
  */
 class DurableKvStorePropertyTest {
 
@@ -25,21 +27,31 @@ class DurableKvStorePropertyTest {
   /** Close the store and open it again from disk. */
   record Reopen() {}
 
+  /** Take a snapshot and wait for it (and compaction) to finish. */
+  record Snapshot() {}
+
   @Provide
   Arbitrary<List<Object>> steps() {
     Arbitrary<Object> op = KvStoreModel.ops().map(o -> o);
     Arbitrary<Object> reopen = Arbitraries.just(new Reopen());
-    return Arbitraries.frequencyOf(Tuple.of(20, op), Tuple.of(1, reopen)).list().ofMaxSize(150);
+    Arbitrary<Object> snapshot = Arbitraries.just(new Snapshot());
+    return Arbitraries.frequencyOf(Tuple.of(20, op), Tuple.of(1, reopen), Tuple.of(2, snapshot))
+        .list()
+        .ofMaxSize(150);
   }
 
   @Property(tries = 60)
-  void matchesAHashMapAcrossReopens(@ForAll @From("steps") List<Object> steps) throws Exception {
+  void matchesAHashMapAcrossSnapshotsAndReopens(@ForAll @From("steps") List<Object> steps)
+      throws Exception {
     Path dir = Files.createTempDirectory("kvprop-");
     Map<String, byte[]> model = new HashMap<>();
     DurableKvStore store = DurableKvStore.open(dir, OPTIONS);
     try {
       for (Object step : steps) {
-        if (step instanceof Reopen) {
+        if (step instanceof Snapshot) {
+          store.snapshot().join();
+          KvStoreModel.assertSameContents(store, model);
+        } else if (step instanceof Reopen) {
           store.close();
           store = DurableKvStore.open(dir, OPTIONS);
           KvStoreModel.assertSameContents(store, model);
