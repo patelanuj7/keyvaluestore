@@ -1,19 +1,61 @@
 plugins {
     java
     application
+    alias(libs.plugins.spotless)
 }
 
-group = "io.github.patelanuj7"
-version = "0.1.0-SNAPSHOT"
+allprojects {
+    apply(plugin = "java")
+    apply(plugin = "com.diffplug.spotless")
 
-java {
-    toolchain {
-        languageVersion = JavaLanguageVersion.of(21)
+    group = "io.github.patelanuj7"
+    version = "0.1.0-SNAPSHOT"
+
+    repositories {
+        mavenCentral()
     }
-}
 
-repositories {
-    mavenCentral()
+    java {
+        toolchain {
+            languageVersion = JavaLanguageVersion.of(21)
+        }
+    }
+
+    tasks.withType<JavaCompile>().configureEach {
+        options.encoding = "UTF-8"
+        options.compilerArgs.addAll(listOf("-Xlint:all", "-Werror"))
+    }
+
+    val libs = rootProject.libs
+    dependencies {
+        testImplementation(platform(libs.junit.bom))
+        testImplementation(libs.junit.jupiter)
+        testImplementation(libs.assertj)
+        testImplementation(libs.jqwik)
+        testRuntimeOnly(libs.junit.launcher)
+    }
+
+    tasks.withType<Test>().configureEach {
+        useJUnitPlatform()
+        testLogging {
+            events("failed", "skipped")
+            exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+        }
+    }
+
+    spotless {
+        java {
+            googleJavaFormat(rootProject.libs.versions.googleJavaFormat.get())
+            removeUnusedImports()
+            trimTrailingWhitespace()
+            endWithNewline()
+        }
+        kotlinGradle {
+            target("*.gradle.kts")
+            trimTrailingWhitespace()
+            endWithNewline()
+        }
+    }
 }
 
 application {

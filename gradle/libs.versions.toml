@@ -1,0 +1,18 @@
+[versions]
+junit = "5.11.4"
+assertj = "3.27.3"
+jqwik = "1.9.2"
+hdrhistogram = "2.2.2"
+spotless = "7.0.4"
+googleJavaFormat = "1.27.0"
+
+[libraries]
+junit-bom = { module = "org.junit:junit-bom", version.ref = "junit" }
+junit-jupiter = { module = "org.junit.jupiter:junit-jupiter" }
+junit-launcher = { module = "org.junit.platform:junit-platform-launcher" }
+assertj = { module = "org.assertj:assertj-core", version.ref = "assertj" }
+jqwik = { module = "net.jqwik:jqwik", version.ref = "jqwik" }
+hdrhistogram = { module = "org.hdrhistogram:HdrHistogram", version.ref = "hdrhistogram" }
+
+[plugins]
+spotless = { id = "com.diffplug.spotless", version.ref = "spotless" }
