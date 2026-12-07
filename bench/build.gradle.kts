@@ -9,4 +9,5 @@ dependencies {
 
 application {
     mainClass = "io.github.patelanuj7.keyvaluestore.bench.LoadGenerator"
+    applicationDefaultJvmArgs = listOf("-Xmx2g")
 }
