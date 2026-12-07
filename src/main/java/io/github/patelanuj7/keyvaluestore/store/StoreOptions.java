@@ -1,5 +1,6 @@
 package io.github.patelanuj7.keyvaluestore.store;
 
+import io.github.patelanuj7.keyvaluestore.io.CrashPoints;
 import java.util.Objects;
 
 /**
@@ -7,16 +8,31 @@ import java.util.Objects;
  *
  * @param limits key and value size limits
  * @param walSegmentBytes size at which the WAL rolls over to a new segment
+ * @param snapshotThresholdBytes WAL bytes written since the last snapshot that trigger a new one in
+ *     the background; 0 disables automatic snapshots
+ * @param crashPoints test hook for simulating crashes; {@link CrashPoints#NONE} in production
  */
-public record StoreOptions(KeyValueLimits limits, long walSegmentBytes) {
+public record StoreOptions(
+    KeyValueLimits limits,
+    long walSegmentBytes,
+    long snapshotThresholdBytes,
+    CrashPoints crashPoints) {
 
   /** Default WAL segment size: 64 MiB. */
   public static final long DEFAULT_WAL_SEGMENT_BYTES = 64L * 1024 * 1024;
 
+  /** Default snapshot trigger: 64 MiB of WAL since the last snapshot. */
+  public static final long DEFAULT_SNAPSHOT_THRESHOLD_BYTES = 64L * 1024 * 1024;
+
   public StoreOptions {
     Objects.requireNonNull(limits, "limits");
+    Objects.requireNonNull(crashPoints, "crashPoints");
     if (walSegmentBytes < 1024) {
       throw new IllegalArgumentException("walSegmentBytes must be >= 1024: " + walSegmentBytes);
+    }
+    if (snapshotThresholdBytes < 0) {
+      throw new IllegalArgumentException(
+          "snapshotThresholdBytes must be >= 0: " + snapshotThresholdBytes);
     }
   }
 
@@ -32,6 +48,8 @@ public record StoreOptions(KeyValueLimits limits, long walSegmentBytes) {
   public static final class Builder {
     private KeyValueLimits limits = KeyValueLimits.DEFAULT;
     private long walSegmentBytes = DEFAULT_WAL_SEGMENT_BYTES;
+    private long snapshotThresholdBytes = DEFAULT_SNAPSHOT_THRESHOLD_BYTES;
+    private CrashPoints crashPoints = CrashPoints.NONE;
 
     private Builder() {}
 
@@ -45,8 +63,19 @@ public record StoreOptions(KeyValueLimits limits, long walSegmentBytes) {
       return this;
     }
 
+    /** Sets the automatic snapshot trigger; 0 disables automatic snapshots. */
+    public Builder snapshotThresholdBytes(long snapshotThresholdBytes) {
+      this.snapshotThresholdBytes = snapshotThresholdBytes;
+      return this;
+    }
+
+    public Builder crashPoints(CrashPoints crashPoints) {
+      this.crashPoints = crashPoints;
+      return this;
+    }
+
     public StoreOptions build() {
-      return new StoreOptions(limits, walSegmentBytes);
+      return new StoreOptions(limits, walSegmentBytes, snapshotThresholdBytes, crashPoints);
     }
   }
 }

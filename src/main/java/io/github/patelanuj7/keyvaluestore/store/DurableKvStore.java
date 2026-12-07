@@ -1,28 +1,43 @@
 package io.github.patelanuj7.keyvaluestore.store;
 
+import io.github.patelanuj7.keyvaluestore.io.CrashPoints;
 import io.github.patelanuj7.keyvaluestore.io.DirectoryLock;
 import io.github.patelanuj7.keyvaluestore.io.FileSync;
 import io.github.patelanuj7.keyvaluestore.recovery.RecoveryManager;
 import io.github.patelanuj7.keyvaluestore.recovery.RecoveryReport;
+import io.github.patelanuj7.keyvaluestore.snapshot.Compactor;
+import io.github.patelanuj7.keyvaluestore.snapshot.SnapshotInfo;
+import io.github.patelanuj7.keyvaluestore.snapshot.SnapshotWriter;
 import io.github.patelanuj7.keyvaluestore.wal.WalRecord;
 import io.github.patelanuj7.keyvaluestore.wal.WalWriter;
 import java.io.IOException;
+import java.lang.System.Logger.Level;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * A {@link KvStore} whose writes survive a process crash, backed by a write-ahead log.
+ * A {@link KvStore} whose writes survive a process crash, backed by a write-ahead log and periodic
+ * snapshots.
  *
  * <h2>Guarantees</h2>
  *
  * <ul>
  *   <li><b>Durability.</b> {@link #set} and {@link #delete} return only after their WAL record has
  *       been forced to stable storage. If they return normally, the write survives a crash of this
- *       process at any later moment.
+ *       process at any later moment, including during a snapshot or compaction.
  *   <li><b>No reads of non-durable data.</b> A write becomes visible to {@link #get} only after it
  *       is durable, so a reader can never observe a value that a crash would then take away.
  *   <li><b>Fail-stop on I/O errors.</b> If a WAL append fails, the store stops accepting writes
@@ -39,44 +54,75 @@ import java.util.concurrent.locks.ReentrantLock;
  * #get} reads the {@link ConcurrentHashMap} directly. Holding the lock across the fsync limits
  * write throughput to one fsync per write; group commit (batching several writes per fsync) is the
  * planned fix.
+ *
+ * <h2>Snapshots</h2>
+ *
+ * <p>Snapshots run one at a time on a background thread, either when the WAL has grown by {@link
+ * StoreOptions#snapshotThresholdBytes()} since the last one or when {@link #snapshot()} is called.
+ * Under the writer lock the snapshot thread rolls the WAL to a new segment and copies the map; this
+ * gives a point-in-time view at exactly {@code lastSeq}. The copy is O(n) in the number of keys and
+ * writers wait for it. Writing the file and compacting then happen off the lock.
  */
 public final class DurableKvStore implements KvStore {
 
+  private static final System.Logger LOG = System.getLogger(DurableKvStore.class.getName());
+
   private final Path dir;
-  private final KeyValueLimits limits;
+  private final StoreOptions options;
+  private final CrashPoints crashPoints;
   private final DirectoryLock dirLock;
   private final ConcurrentHashMap<String, byte[]> map;
   private final ReentrantLock writeLock = new ReentrantLock();
   private final WalWriter wal;
   private final RecoveryReport recoveryReport;
+  private final ExecutorService snapshotExecutor;
+  private final AtomicBoolean autoSnapshotQueued = new AtomicBoolean();
+  private final AtomicBoolean closing = new AtomicBoolean();
+  private final AtomicLong snapshotsTaken = new AtomicLong();
 
   /** Seq of the last durable write. Written under {@link #writeLock}. */
   private volatile long lastSeq;
+
+  /** Last seq covered by the newest snapshot on disk, or 0. */
+  private volatile long lastSnapshotSeq;
+
+  /** WAL bytes appended since the last snapshot's roll. Guarded by {@link #writeLock}. */
+  private long walBytesSinceSnapshot;
 
   private volatile boolean closed;
   private volatile Throwable failure;
 
   private DurableKvStore(
       Path dir,
-      KeyValueLimits limits,
+      StoreOptions options,
       DirectoryLock dirLock,
       ConcurrentHashMap<String, byte[]> map,
       WalWriter wal,
-      RecoveryReport report) {
+      RecoveryManager.Result recovered) {
     this.dir = dir;
-    this.limits = limits;
+    this.options = options;
+    this.crashPoints = options.crashPoints();
     this.dirLock = dirLock;
     this.map = map;
     this.wal = wal;
-    this.recoveryReport = report;
-    this.lastSeq = report.lastSeq();
+    this.recoveryReport = recovered.report();
+    this.lastSeq = recovered.lastSeq();
+    this.lastSnapshotSeq = recovered.report().snapshotLastSeq();
+    this.walBytesSinceSnapshot = recovered.walBytesSinceSnapshot();
+    this.snapshotExecutor =
+        Executors.newSingleThreadExecutor(
+            r -> {
+              Thread t = new Thread(r, "kv-snapshot");
+              t.setDaemon(true);
+              return t;
+            });
   }
 
   /**
    * Opens the store in {@code dir}, creating the directory if needed and recovering any existing
-   * state from the WAL.
+   * state from the newest valid snapshot and the WAL.
    *
-   * @throws CorruptLogException if the log is damaged somewhere a torn write cannot explain
+   * @throws CorruptLogException if on-disk data is damaged in a way a crash cannot explain
    * @throws StorageException if the directory is in use or an I/O error occurs
    */
   public static DurableKvStore open(Path dir, StoreOptions options) {
@@ -97,8 +143,10 @@ public final class DurableKvStore implements KvStore {
               options.walSegmentBytes(),
               recovered.newestSegment(),
               recovered.lastSeq() + 1,
-              recovered.olderSegmentsBytes());
-      return new DurableKvStore(absolute, options.limits(), lock, map, wal, recovered.report());
+              recovered.olderSegmentsBytes(),
+              options.crashPoints());
+      LOG.log(Level.INFO, "{0}: {1}", absolute, recovered.report());
+      return new DurableKvStore(absolute, options, lock, map, wal, recovered);
     } catch (IOException | RuntimeException e) {
       try {
         lock.close();
@@ -124,7 +172,7 @@ public final class DurableKvStore implements KvStore {
   @Override
   public void set(String key, byte[] value) {
     KeyValueLimits.validateKey(key);
-    limits.validateValue(value);
+    options.limits().validateValue(value);
     byte[] copy = value.clone();
     writeLock.lock();
     try {
@@ -168,9 +216,34 @@ public final class DurableKvStore implements KvStore {
     return map.size();
   }
 
+  /**
+   * Takes a snapshot of every write acknowledged before this call, then compacts the WAL. Runs on
+   * the snapshot thread after any snapshot already in progress.
+   *
+   * @return a future that completes once the snapshot is durable and compaction has finished
+   */
+  public CompletableFuture<SnapshotInfo> snapshot() {
+    ensureOpen();
+    try {
+      return CompletableFuture.supplyAsync(this::takeSnapshot, snapshotExecutor);
+    } catch (RejectedExecutionException e) {
+      return CompletableFuture.failedFuture(new IllegalStateException("store is closed", e));
+    }
+  }
+
   /** Seq of the last durable write, or 0 if nothing has ever been written. */
   public long lastSeq() {
     return lastSeq;
+  }
+
+  /** Last seq covered by the newest snapshot, or 0 if there is none. */
+  public long lastSnapshotSeq() {
+    return lastSnapshotSeq;
+  }
+
+  /** Snapshots written since this store was opened. */
+  public long snapshotsTaken() {
+    return snapshotsTaken.get();
   }
 
   /** Total size of the WAL segments on disk, in bytes. */
@@ -193,15 +266,26 @@ public final class DurableKvStore implements KvStore {
     return dir;
   }
 
-  /** Closes the WAL (with a final fsync) and releases the directory lock. */
+  /**
+   * Stops accepting operations, waits for a running snapshot to finish, closes the WAL (with a
+   * final fsync) and releases the directory lock.
+   */
   @Override
   public void close() {
+    if (!closing.compareAndSet(false, true)) {
+      return;
+    }
+    closed = true;
+    snapshotExecutor.shutdown();
+    try {
+      if (!snapshotExecutor.awaitTermination(1, TimeUnit.MINUTES)) {
+        LOG.log(Level.WARNING, "snapshot still running after 1 minute; closing anyway");
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
     writeLock.lock();
     try {
-      if (closed) {
-        return;
-      }
-      closed = true;
       try {
         wal.close();
       } finally {
@@ -214,14 +298,90 @@ public final class DurableKvStore implements KvStore {
     }
   }
 
+  /** Appends under the writer lock and schedules a snapshot if the WAL has grown enough. */
   private void append(WalRecord record) {
+    int bytes;
     try {
-      wal.append(record);
+      bytes = wal.append(record);
     } catch (IOException | RuntimeException e) {
-      failure = e;
-      throw new StorageException(
-          "WAL append failed; the store rejects writes until it is reopened", e);
+      throw fail("WAL append failed", e);
     }
+    walBytesSinceSnapshot += bytes;
+    long threshold = options.snapshotThresholdBytes();
+    if (threshold > 0
+        && walBytesSinceSnapshot >= threshold
+        && autoSnapshotQueued.compareAndSet(false, true)) {
+      try {
+        snapshotExecutor.execute(this::runAutomaticSnapshot);
+      } catch (RejectedExecutionException e) {
+        autoSnapshotQueued.set(false); // closing
+      }
+    }
+  }
+
+  private void runAutomaticSnapshot() {
+    try {
+      takeSnapshot();
+    } catch (RuntimeException e) {
+      LOG.log(Level.WARNING, "automatic snapshot failed; the WAL is intact and keeps growing", e);
+    } finally {
+      autoSnapshotQueued.set(false);
+    }
+  }
+
+  /** Runs on the snapshot thread. */
+  private SnapshotInfo takeSnapshot() {
+    Map<String, byte[]> copy;
+    long seq;
+    writeLock.lock();
+    try {
+      ensureWritable();
+      seq = lastSeq;
+      try {
+        // Rolling first makes the snapshot boundary a segment boundary, so every older segment
+        // becomes deletable as a whole once the snapshot is safe.
+        wal.roll(seq + 1);
+      } catch (IOException e) {
+        throw fail("WAL roll failed", e);
+      }
+      crashPoints.hit(CrashPoints.SNAPSHOT_AFTER_WAL_ROLL);
+      // Values are never mutated after insertion, so a shallow copy is a consistent view at seq.
+      copy = new HashMap<>(map);
+      walBytesSinceSnapshot = 0;
+    } catch (IOException e) {
+      throw new StorageException("snapshot interrupted", e);
+    } finally {
+      writeLock.unlock();
+    }
+
+    try {
+      SnapshotInfo info = SnapshotWriter.write(dir, seq, copy, crashPoints);
+      lastSnapshotSeq = seq;
+      snapshotsTaken.incrementAndGet();
+      Compactor.Result compacted = Compactor.compact(dir, crashPoints);
+      writeLock.lock();
+      try {
+        wal.forgetDeletedBytes(compacted.walBytesDeleted());
+      } finally {
+        writeLock.unlock();
+      }
+      LOG.log(
+          Level.DEBUG,
+          "snapshot at seq {0}: {1} entries, {2} bytes; deleted {3} segments, {4} snapshots",
+          seq,
+          info.entries(),
+          info.bytes(),
+          compacted.segmentsDeleted(),
+          compacted.snapshotsDeleted());
+      return info;
+    } catch (IOException e) {
+      throw new StorageException("snapshot at seq " + seq + " failed", e);
+    }
+  }
+
+  private StorageException fail(String what, Throwable cause) {
+    failure = cause;
+    return new StorageException(what + "; the store rejects writes until it is reopened", cause);
   }
 
   private void ensureOpen() {

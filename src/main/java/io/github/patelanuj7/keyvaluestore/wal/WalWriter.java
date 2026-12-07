@@ -1,5 +1,6 @@
 package io.github.patelanuj7.keyvaluestore.wal;
 
+import io.github.patelanuj7.keyvaluestore.io.CrashPoints;
 import io.github.patelanuj7.keyvaluestore.io.FileSync;
 import java.io.Closeable;
 import java.io.IOException;
@@ -24,15 +25,17 @@ public final class WalWriter implements Closeable {
 
   private final Path dir;
   private final long segmentBytes;
+  private final CrashPoints crashPoints;
   private FileChannel channel;
   private long segmentStartSeq;
   private long position;
   private boolean segmentHasRecords;
   private long closedSegmentsBytes;
 
-  private WalWriter(Path dir, long segmentBytes) {
+  private WalWriter(Path dir, long segmentBytes, CrashPoints crashPoints) {
     this.dir = dir;
     this.segmentBytes = segmentBytes;
+    this.crashPoints = crashPoints;
   }
 
   /**
@@ -45,10 +48,22 @@ public final class WalWriter implements Closeable {
   public static WalWriter open(
       Path dir, long segmentBytes, Existing last, long nextSeq, long otherSegmentsBytes)
       throws IOException {
+    return open(dir, segmentBytes, last, nextSeq, otherSegmentsBytes, CrashPoints.NONE);
+  }
+
+  /** As {@link #open(Path, long, Existing, long, long)}, with crash points for tests. */
+  public static WalWriter open(
+      Path dir,
+      long segmentBytes,
+      Existing last,
+      long nextSeq,
+      long otherSegmentsBytes,
+      CrashPoints crashPoints)
+      throws IOException {
     if (segmentBytes < WalSegmentHeader.BYTES) {
       throw new IllegalArgumentException("segment size too small: " + segmentBytes);
     }
-    WalWriter writer = new WalWriter(dir, segmentBytes);
+    WalWriter writer = new WalWriter(dir, segmentBytes, crashPoints);
     writer.closedSegmentsBytes = otherSegmentsBytes;
     if (last == null) {
       writer.createSegment(nextSeq);
@@ -68,8 +83,10 @@ public final class WalWriter implements Closeable {
    * Appends {@code record} and forces it to stable storage. Returns only after the record is
    * durable: {@code FileChannel.force(false)}, which is {@code fdatasync} on Linux, has completed.
    * If this throws, the file may contain part of the record and the writer must not be used again.
+   *
+   * @return the number of bytes appended
    */
-  public void append(WalRecord record) throws IOException {
+  public int append(WalRecord record) throws IOException {
     ByteBuffer buf = WalRecordCodec.encode(record);
     if (segmentHasRecords && position + buf.remaining() > segmentBytes) {
       roll(record.seq());
@@ -79,6 +96,7 @@ public final class WalWriter implements Closeable {
     channel.force(false);
     position += length;
     segmentHasRecords = true;
+    return length;
   }
 
   /**
@@ -98,6 +116,11 @@ public final class WalWriter implements Closeable {
   /** Total bytes in all segments this writer knows about, including headers. */
   public long totalBytes() {
     return closedSegmentsBytes + position;
+  }
+
+  /** Records that compaction deleted {@code bytes} worth of old segments. */
+  public void forgetDeletedBytes(long bytes) {
+    closedSegmentsBytes -= bytes;
   }
 
   /** Start seq of the segment currently being appended to. */
@@ -131,6 +154,7 @@ public final class WalWriter implements Closeable {
       }
       ch.force(true);
     }
+    crashPoints.hit(CrashPoints.WAL_SEGMENT_BEFORE_RENAME);
     FileSync.atomicMove(tmp, target);
     FileSync.fsyncDirectory(dir);
     channel = FileChannel.open(target, StandardOpenOption.WRITE);
