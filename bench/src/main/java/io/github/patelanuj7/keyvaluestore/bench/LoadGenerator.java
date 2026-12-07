@@ -332,10 +332,7 @@ public final class LoadGenerator {
       while (!stop.get()) {
         long begin;
         if (intervalNanos > 0) {
-          long now = System.nanoTime();
-          if (now < intended) {
-            LockSupport.parkNanos(intended - now);
-          }
+          waitUntil(intended);
           begin = intended; // latency is measured from when the request SHOULD have started
           intended += intervalNanos;
         } else {
@@ -361,6 +358,28 @@ public final class LoadGenerator {
       }
     }
   }
+
+  /**
+   * Waits until {@code deadline} (a {@link System#nanoTime} value). Parks for the bulk of a long
+   * wait but spins for the last {@value #SPIN_NANOS} ns: on Windows a park sleeps for at least one
+   * ~15.6 ms timer tick, so parking for sub-millisecond gaps would turn a fixed rate into 16 ms
+   * bursts and add up to 16 ms of fake latency. Spinning costs one core per client thread.
+   */
+  private static void waitUntil(long deadline) {
+    while (true) {
+      long remaining = deadline - System.nanoTime();
+      if (remaining <= 0) {
+        return;
+      }
+      if (remaining > SPIN_NANOS) {
+        LockSupport.parkNanos(remaining - SPIN_NANOS);
+      } else {
+        Thread.onSpinWait();
+      }
+    }
+  }
+
+  private static final long SPIN_NANOS = 20_000_000L;
 
   private static void preload(String host, int port, int clients, int keys, String value)
       throws Exception {
