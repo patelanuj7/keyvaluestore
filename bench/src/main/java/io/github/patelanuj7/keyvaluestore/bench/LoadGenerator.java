@@ -266,6 +266,10 @@ public final class LoadGenerator {
             errors.get(),
             snapshots);
     System.out.println(summary);
+    String writesPerSync = writesPerSync(statsBefore, statsAfter);
+    if (writesPerSync != null) {
+      System.out.println("  " + writesPerSync);
+    }
 
     String csv = opts.get("csv");
     if (csv != null) {
@@ -402,6 +406,28 @@ public final class LoadGenerator {
     }
     for (Thread t : threads) {
       t.join();
+    }
+  }
+
+  /** Mean writes per WAL fsync over the run, from the server's seq and wal_syncs counters. */
+  static String writesPerSync(String before, String after) {
+    try {
+      long writes =
+          Long.parseLong(statsField(after, "seq")) - Long.parseLong(statsField(before, "seq"));
+      long syncs =
+          Long.parseLong(statsField(after, "wal_syncs"))
+              - Long.parseLong(statsField(before, "wal_syncs"));
+      if (syncs == 0) {
+        return writes == 0 ? null : "%d writes, no fsyncs".formatted(writes);
+      }
+      return String.format(
+          Locale.ROOT,
+          "%d writes, %d fsyncs: %.1f writes per fsync",
+          writes,
+          syncs,
+          (double) writes / syncs);
+    } catch (NumberFormatException e) {
+      return null; // a server without wal_syncs
     }
   }
 
