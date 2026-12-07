@@ -21,7 +21,8 @@ next to it.
    error and is never silently skipped. *Tests:* `TruncateAtEveryOffsetTest`, `BitFlipTest`,
    `RecoveryManagerTest`.
 5. **Atomic snapshots.** A crash during snapshotting leaves either the old snapshot or the new one,
-   never a partial one. *(Phase 3.)*
+   never a partial one. *Tests:* `CrashPointTest`, `SnapshotFileTest`,
+   `RecoveryWithSnapshotTest`.
 
 **Limits.** `kill -9` tests *process* crashes: the OS page cache survives them, so on its own it
 does not prove power-loss safety. Single node only. Values are held in memory, so the dataset must
@@ -188,6 +189,93 @@ per-segment random salt mixed into each CRC.
 - `DurableKvStorePropertyTest`: the Phase 1 `HashMap` model with random reopen steps and 1 KiB
   segments.
 
+## Phase 3: Snapshots and log compaction
+
+### Snapshot format
+
+```
+header   | magic "SKVSNAP1" (8) | version int32 | lastSeq int64 | entryCount int64 |
+entries  | keyLen int32 | key | valLen int32 | value |   x entryCount
+footer   | crc32c int32 over every byte before it |
+```
+
+The reader streams the file once, loading entries as it goes, and checks the footer CRC at the
+end. If anything fails, the partially loaded map is discarded. `SnapshotFileTest` checks that every
+single-bit flip and every truncation is rejected.
+
+### Taking a snapshot
+
+```
+snapshot thread                                 writers
+---------------                                 -------
+lock writeLock                                  (blocked)
+  wal.roll(lastSeq + 1)   <- new segment
+  copy = new HashMap(map)   O(n) pause
+  seq = lastSeq
+unlock                                          (resume, append to new segment)
+write snapshot-<seq>.tmp, fsync
+rename -> snapshot-<seq>.snap (ATOMIC_MOVE)
+fsync directory
+compact
+```
+
+- **Rolling the WAL first** makes the snapshot boundary a segment boundary, so every older segment
+  can later be deleted as a whole file. No log rewriting is ever needed.
+- **The map copy is a consistent cut at `seq`** because writers change the map only under the
+  writer lock. It is a shallow copy: stored `byte[]` values are never mutated after insertion. The
+  copy is an O(n) pause for writers; it is measured in Phase 6.
+- **One snapshot at a time**, on a single background thread. `snapshot()` returns a
+  `CompletableFuture`; automatic snapshots are queued when the WAL has grown by
+  `snapshotThresholdBytes` (default 64 MiB) since the last one, with a flag so at most one automatic
+  snapshot is queued.
+- **A failed snapshot loses nothing.** The WAL is untouched until a new snapshot is durable, so the
+  failure is logged and the WAL keeps growing until the next attempt.
+
+### Atomicity
+
+Write to `snapshot-N.tmp`, fsync it, `ATOMIC_MOVE` it to `snapshot-N.snap`, fsync the directory.
+A crash leaves either no `snapshot-N.snap` or a complete one; recovery deletes stray `.tmp` files.
+The CRC is a second line of defence in case the file is damaged later.
+
+### Compaction and retention
+
+The newest **two** snapshots are kept so recovery can fall back to the older one if the newest is
+damaged. I deliberately keep **the WAL after the older snapshot**, not just after the newest one.
+If compaction deleted everything up to the newest snapshot (the obvious rule), the fallback would be
+useless: the older snapshot plus a WAL that starts later than it ends is a gap, and recovery would
+refuse to start. The cost is about two snapshot intervals of WAL on disk instead of one. With only
+one snapshot, nothing is deleted yet, because the fallback is then a full replay from seq 1.
+
+Segments are deleted **oldest first**, then the directory is fsynced. A crash in the middle leaves a
+contiguous suffix of the log, never a hole.
+
+### Recovery v2
+
+1. Delete `.tmp` files.
+2. Load the newest snapshot whose CRC verifies. A snapshot that fails is renamed to `.corrupt`
+   (kept for inspection, never loaded again, and not counted by retention) and the next older one is
+   tried.
+3. Skip segments wholly covered by the snapshot without reading them. They exist only for the
+   fallback, and reading them would make recovery slower and fail on damage in data that is no
+   longer needed.
+4. Replay the remaining segments, applying records with seq > the snapshot's `lastSeq`. The first
+   replayed segment must start at or before `lastSeq + 1`; otherwise records are missing and startup
+   fails.
+
+### Crash points
+
+`CrashPoints` is a tiny interface the snapshot, compaction and segment-creation code calls at named
+steps; it is a no-op in production. `CrashPointTest` arms one point at a time, lets it throw, abandons
+the store, reopens the directory and checks every acknowledged write, then checks the recovered
+store can take another snapshot. It also asserts that the point actually fired, so a crash point that
+is renamed or no longer reached cannot make the test pass by doing nothing. Points:
+`snapshot_after_wal_roll`, `after_snapshot_tmp_write`, `before_rename`,
+`after_rename_before_dir_fsync`, `during_snapshot_delete`, `during_segment_delete`,
+`after_segment_delete`, `wal_segment_before_rename`.
+
+What this simulates is a *process* crash at that step: everything written before it has reached the
+OS. It does not simulate losing unsynced data; Phase 7's simulated file system does.
+
 ## Interview questions
 
 ### Phase 0
@@ -252,3 +340,30 @@ prefix of the final segment, which is exactly what a process crash mid-append ca
 recovery produces precisely the complete records and nothing else. It does not model the page
 cache losing unsynced data or reordering writes; that is what the simulated file system in Phase 7
 is for.
+
+### Phase 3
+
+**Why roll the WAL at the moment of the snapshot?** It turns the snapshot's `lastSeq` into a segment
+boundary. Everything before the boundary can then be deleted by deleting whole files, which is
+cheap and atomic per file. Without the roll, compaction would have to rewrite the segment that
+straddles the boundary.
+
+**How do you get a consistent snapshot without stopping the world for the whole write?** Only the
+copy happens under the writer lock; serializing and fsyncing the file happens afterwards. Because
+values are immutable once stored, a shallow `HashMap` copy is enough. The remaining pause is O(n)
+in the number of keys, and Phase 6 measures it. A copy-on-write or versioned map could remove it.
+
+**Why keep two snapshots, and why does that change what you can delete from the WAL?** A second
+snapshot is only useful as a fallback if the WAL after it still exists. So the deletion horizon is
+the *older* retained snapshot, not the newest. I tested the fallback by corrupting the newest
+snapshot and checking that recovery uses the older one and replays the WAL from there.
+
+**What happens if the process dies halfway through deleting old segments?** Segments are deleted
+oldest first, so the survivors are still a contiguous run of the log that starts at or before the
+older snapshot's `lastSeq + 1`. `CrashPointTest` covers that point (`during_segment_delete`).
+
+**Why rename instead of writing the snapshot in place?** A rename within one directory is atomic on
+POSIX and NTFS, so readers see either the old name set or the new one. Writing in place could leave
+a half-written file under the real name. The `.tmp` file is fsynced before the rename, so the rename
+can't expose a file whose contents are not yet durable, and the directory is fsynced after it so
+the rename itself is durable.
