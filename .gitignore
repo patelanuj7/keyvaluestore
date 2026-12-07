@@ -28,3 +28,6 @@ harness/*.log
 bench/*.log
 harness/runs/
 bench/results/raw/
+
+# jqwik failure databases
+.jqwik-database
