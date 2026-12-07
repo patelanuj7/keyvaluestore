@@ -9,7 +9,6 @@ import io.github.patelanuj7.keyvaluestore.wal.WalWriter;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
@@ -91,8 +90,7 @@ public final class DurableKvStore implements KvStore {
     DirectoryLock lock = DirectoryLock.acquire(absolute);
     try {
       ConcurrentHashMap<String, byte[]> map = new ConcurrentHashMap<>();
-      RecoveryManager.Result recovered =
-          RecoveryManager.recover(absolute, record -> apply(map, record));
+      RecoveryManager.Result recovered = RecoveryManager.recover(absolute, map);
       WalWriter wal =
           WalWriter.open(
               absolute,
@@ -223,13 +221,6 @@ public final class DurableKvStore implements KvStore {
       failure = e;
       throw new StorageException(
           "WAL append failed; the store rejects writes until it is reopened", e);
-    }
-  }
-
-  private static void apply(Map<String, byte[]> map, WalRecord record) {
-    switch (record.type()) {
-      case SET -> map.put(record.key(), record.value());
-      case DELETE -> map.remove(record.key());
     }
   }
 

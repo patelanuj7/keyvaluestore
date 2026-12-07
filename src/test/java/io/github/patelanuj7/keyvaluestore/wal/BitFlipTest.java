@@ -11,7 +11,9 @@ import io.github.patelanuj7.keyvaluestore.testing.TestFiles;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -48,6 +50,17 @@ class BitFlipTest {
     tailStart = pristine.length - WalRecordCodec.encodedSize(written.getLast());
   }
 
+  private Map<String, byte[]> stateAfter(int records) {
+    Map<String, byte[]> state = new HashMap<>();
+    for (WalRecord r : written.subList(0, records)) {
+      switch (r.type()) {
+        case SET -> state.put(r.key(), r.value());
+        case DELETE -> state.remove(r.key());
+      }
+    }
+    return state;
+  }
+
   @Test
   void anyFlipInTheTailRecordIsTruncatedNotApplied() throws Exception {
     for (int offset = tailStart; offset < pristine.length; offset++) {
@@ -55,10 +68,13 @@ class BitFlipTest {
         Files.write(segment, pristine);
         TestFiles.flipBit(segment, offset, bit);
 
-        List<WalRecord> replayed = new ArrayList<>();
-        RecoveryManager.Result result = RecoveryManager.recover(dir, replayed::add);
+        Map<String, byte[]> recovered = new HashMap<>();
+        RecoveryManager.Result result = RecoveryManager.recover(dir, recovered);
 
-        assertThat(replayed).as("offset %d bit %d", offset, bit).isEqualTo(written.subList(0, 7));
+        assertThat(recovered)
+            .as("offset %d bit %d", offset, bit)
+            .containsOnlyKeys(stateAfter(RECORDS - 1).keySet());
+        stateAfter(RECORDS - 1).forEach((k, v) -> assertThat(recovered.get(k)).isEqualTo(v));
         assertThat(result.lastSeq()).isEqualTo(RECORDS - 1);
         assertThat(Files.size(segment)).isEqualTo(tailStart);
       }
@@ -74,7 +90,7 @@ class BitFlipTest {
 
         int at = offset;
         int b = bit;
-        assertThatThrownBy(() -> RecoveryManager.recover(dir, r -> {}))
+        assertThatThrownBy(() -> RecoveryManager.recover(dir, new HashMap<>()))
             .as("offset %d bit %d", at, b)
             .isInstanceOf(CorruptLogException.class);
         assertThat(Files.readAllBytes(segment))
