@@ -22,9 +22,21 @@ jobs:
       - name: Build
         run: ./gradlew build --console=plain
 
-      - name: Upload test reports
+      - name: Crash harness (25 kill -9 cycles)
+        run: ./gradlew :harness:run --console=plain --args="--iterations 25 --seed ${{ github.run_id }}"
+
+      - name: Crash harness detects a deliberately broken server
+        run: >
+          ./gradlew :harness:run --console=plain
+          --args="--iterations 25 --work-dir build/crash-harness-broken
+          --server-arg --unsafe-buffered-wal --expect-violation"
+
+      - name: Upload test reports and harness output
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: test-reports
-          path: "**/build/reports/tests/"
+          path: |
+            **/build/reports/tests/
+            harness/build/crash-harness/violation-report.txt
+            harness/build/crash-harness/logs/
