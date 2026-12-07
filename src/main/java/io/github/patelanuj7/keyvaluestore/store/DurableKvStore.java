@@ -63,9 +63,12 @@ import java.util.concurrent.locks.ReentrantLock;
  *
  * <p>Snapshots run one at a time on a background thread, either when the WAL has grown by {@link
  * StoreOptions#snapshotThresholdBytes()} since the last one or when {@link #snapshot()} is called.
- * Under the writer lock the snapshot thread rolls the WAL to a new segment and copies the map; this
- * gives a point-in-time view at exactly {@code lastSeq}. The copy is O(n) in the number of keys and
- * writers wait for it. Writing the file and compacting then happen off the lock.
+ * Under the writer lock the snapshot thread only rolls the WAL to a new segment at {@code lastSeq},
+ * which takes constant time. It then copies the map <em>without</em> the lock, while writers carry
+ * on, so the copy is "fuzzy": it may include some writes after {@code lastSeq}. Recovery replays
+ * every WAL record after {@code lastSeq} on top of it, and because each record sets or deletes a
+ * key's whole value, re-applying one the copy already contains changes nothing. Writing the file
+ * and compacting also happen off the lock.
  */
 public final class DurableKvStore implements KvStore {
 
@@ -435,14 +438,19 @@ public final class DurableKvStore implements KvStore {
         throw fail("WAL roll failed", e);
       }
       crashPoints.hit(CrashPoints.SNAPSHOT_AFTER_WAL_ROLL);
-      // Values are never mutated after insertion, so a shallow copy is a consistent view at seq.
-      copy = new HashMap<>(map);
       walBytesSinceSnapshot = 0;
     } catch (IOException e) {
       throw new StorageException("snapshot interrupted", e);
     } finally {
       writeLock.unlock();
     }
+    // A fuzzy copy, taken while writers continue: each key holds its value as of seq or of some
+    // later write. That is enough, because recovery replays every record after seq on top of it,
+    // and a record overwrites (or deletes) its key's whole value, so replaying a write the copy
+    // already contains is harmless. Every value in the map is already durable in the WAL, so the
+    // records that fix the copy up are always there. Values are never mutated after insertion,
+    // so a shallow copy is safe.
+    copy = new HashMap<>(map);
 
     try {
       SnapshotInfo info = SnapshotWriter.write(io, dir, seq, copy, crashPoints);
