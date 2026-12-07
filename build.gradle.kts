@@ -61,3 +61,25 @@ allprojects {
 application {
     mainClass = "io.github.patelanuj7.keyvaluestore.Main"
 }
+
+tasks.jar {
+    manifest {
+        attributes("Main-Class" to "io.github.patelanuj7.keyvaluestore.Main")
+    }
+}
+
+// A second launcher in the distribution: build/install/keyvaluestore/bin/kvcli
+val kvcliScripts by tasks.registering(CreateStartScripts::class) {
+    mainClass = "io.github.patelanuj7.keyvaluestore.client.KvCli"
+    applicationName = "kvcli"
+    outputDir = layout.buildDirectory.dir("kvcli-scripts").get().asFile
+    classpath = files(tasks.jar) + configurations.runtimeClasspath.get()
+}
+
+distributions {
+    main {
+        contents {
+            from(kvcliScripts) { into("bin") }
+        }
+    }
+}
