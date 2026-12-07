@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.patelanuj7.keyvaluestore.store.CorruptLogException;
+import io.github.patelanuj7.keyvaluestore.testing.TestDir;
 import io.github.patelanuj7.keyvaluestore.wal.WalRecord;
 import io.github.patelanuj7.keyvaluestore.wal.WalSegmentHeader;
 import io.github.patelanuj7.keyvaluestore.wal.WalSegments;
@@ -15,11 +16,10 @@ import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 
 class RecoveryManagerTest {
 
-  @TempDir Path dir;
+  @TestDir Path dir;
 
   @Test
   void emptyDirectoryRecoversToNothing() throws Exception {

@@ -3,13 +3,13 @@ package io.github.patelanuj7.keyvaluestore.io;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.patelanuj7.keyvaluestore.store.StorageException;
+import io.github.patelanuj7.keyvaluestore.testing.TestDir;
 import java.nio.file.Path;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 
 class DirectoryLockTest {
 
-  @TempDir Path dir;
+  @TestDir Path dir;
 
   @Test
   void secondAcquireFailsUntilFirstIsReleased() throws Exception {
