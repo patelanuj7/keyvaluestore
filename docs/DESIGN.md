@@ -276,6 +276,69 @@ is renamed or no longer reached cannot make the test pass by doing nothing. Poin
 What this simulates is a *process* crash at that step: everything written before it has reached the
 OS. It does not simulate losing unsynced data; Phase 7's simulated file system does.
 
+## Phase 4: TCP server and protocol
+
+The protocol is specified in [PROTOCOL.md](PROTOCOL.md).
+
+### Threading model
+
+```
+            accept thread                       worker pool (fixed size N, bounded queue Q)
+client --> ServerSocket.accept() --execute--> [ worker 1: connection A, loop read/exec/reply ]
+                    |                           [ worker 2: connection B ...               ]
+                    +-- pool full? --> "ERR server busy", close
+```
+
+- **Thread per connection, on a fixed pool.** Each worker owns one connection for its lifetime and
+  does blocking reads and writes. It is the simplest model to reason about: per-connection state
+  lives on one thread's stack, and the only shared state is the store, which is already
+  thread-safe. Its limit is that N bounds concurrent connections; virtual threads (Phase 6 option)
+  would lift that without changing the code shape.
+- **Backpressure by rejection.** The queue is bounded, and by default its capacity is **0**
+  (`SynchronousQueue`): when all N workers are busy, a new connection immediately gets
+  `ERR server busy` and is closed. I chose rejection over an unbounded queue because connections
+  here are long-lived: a queued connection would sit silently until some other client disconnects,
+  which looks like a hang, and an unbounded queue turns overload into unbounded memory and latency.
+  An immediate, explicit refusal lets the client back off or go elsewhere. `--queue=Q` allows a
+  small burst buffer when connections are short-lived.
+- **Limits enforced while reading.** `LineReader` keeps at most `maxLineBytes` of a line in memory
+  and fails as soon as a line exceeds it, so a client streaming an endless line costs 70 KiB, not
+  unbounded heap. Idle connections are closed by the socket read timeout, so a pile of idle clients
+  cannot hold every worker forever.
+- **Malformed input never crashes anything.** The parser can only throw `ProtocolException`, which
+  becomes `ERR <reason>`. A jqwik property throws random token soup at it, and another feeds random
+  bytes through the reader and parser together.
+
+### Acknowledgement semantics
+
+`OK` and `DELETED` are written only after `DurableKvStore.set`/`delete` returned, which is after the
+fsync. A client that sees `OK` has a durable write (Guarantee 1). A client whose connection breaks
+before it reads the reply does not know: the write may or may not be durable. The crash harness
+(Phase 5) models exactly that as "in flight".
+
+### Graceful shutdown
+
+On SIGTERM a JVM shutdown hook runs `KvServer.close()` and then `DurableKvStore.close()`:
+
+1. Close the server socket and join the accept thread: no new connections.
+2. Ask every connection to stop. Each handler has a small state machine (idle / busy, guarded by a
+   lock): an idle connection, blocked in `read`, has its socket closed immediately; a busy one
+   finishes its command, sends the reply, and then closes. Because the handler marks itself busy
+   under the same lock *before* executing, there is no window where shutdown closes a socket whose
+   command has started but whose reply cannot be sent.
+3. Wait up to the grace period (10 s) for workers to finish, then force-close the rest.
+4. Close the store: wait for a running snapshot, fsync and close the WAL, release the lock.
+5. `Runtime.halt(0)`, because a JVM ended by SIGTERM otherwise exits with status 143 even when the
+   shutdown was clean.
+
+Windows has no SIGTERM (`Process.destroy()` is a hard kill there), so the process-level SIGTERM test
+runs only on Linux CI; the in-process shutdown test runs everywhere.
+
+### Values on the wire
+
+Values are UTF-8 text because the line is the frame; they cannot contain CR or LF. The store itself
+holds bytes, so a length-prefixed binary command would be an additive change.
+
 ## Interview questions
 
 ### Phase 0
@@ -367,3 +430,27 @@ POSIX and NTFS, so readers see either the old name set or the new one. Writing i
 a half-written file under the real name. The `.tmp` file is fsynced before the rename, so the rename
 can't expose a file whose contents are not yet durable, and the directory is fsynced after it so
 the rename itself is durable.
+
+### Phase 4
+
+**Why reject connections instead of queueing them?** With thread-per-connection, a connection
+occupies a worker until the client leaves. A queued connection would wait silently, possibly for
+minutes, and an unbounded queue converts overload into unbounded latency and memory. Rejecting with
+`ERR server busy` makes overload visible and cheap, and lets the client retry with backoff.
+
+**How do you stop a client from exhausting memory with one huge line?** The line reader enforces
+the limit as bytes arrive. It never buffers more than the limit for one line and fails as soon as a
+line exceeds it, instead of reading the whole line and checking its length afterwards.
+
+**What does a client know if the connection drops after it sent `SET`?** Nothing: the write may or
+may not be durable. That is inherent to any request/response protocol without idempotency keys, and
+it is why the crash harness treats such writes as "in flight", allowed to be present or absent.
+
+**How does graceful shutdown avoid cutting off a command mid-way?** Each connection marks itself
+busy under a lock before executing a command, and shutdown checks that flag under the same lock. Idle
+connections are closed immediately, busy ones finish and reply first. A grace period bounds how long
+shutdown can be held up.
+
+**Why thread-per-connection rather than NIO?** It's the simplest correct model, and the bottleneck
+is the fsync, not the threads. NIO would add a state machine per connection to save threads; with
+JDK 21 virtual threads, the same blocking code could scale to many more connections without that.

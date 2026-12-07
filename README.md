@@ -6,8 +6,8 @@ A durable key-value store in plain Java 21: write-ahead log, crash recovery, sna
 compaction, a TCP server, and a crash-test harness that `kill -9`s it to prove that
 acknowledged writes are never lost.
 
-> **Status:** work in progress. The durable single-node store (WAL, crash recovery, snapshots and
-> log compaction) is done; see [docs/DESIGN.md](docs/DESIGN.md).
+> **Status:** work in progress. The durable store (WAL, crash recovery, snapshots and log
+> compaction) and the TCP server are done; see [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Guarantees
 
@@ -23,12 +23,39 @@ acknowledged writes are never lost.
 `kill -9` tests process crashes, not power loss, and the dataset must fit in RAM. The
 [design doc](docs/DESIGN.md#guarantees) says exactly which test enforces which guarantee.
 
-## Build
+## Quickstart
+
+Requires JDK 21. On Windows use `gradlew.bat` and the `.bat` launchers.
 
 ```sh
-./gradlew build        # Linux / macOS
-gradlew.bat build      # Windows
+./gradlew build installDist                   # compile, test, and build the launchers
+
+build/install/keyvaluestore/bin/keyvaluestore --port=7379 --data-dir=data
+# READY port=7379
 ```
+
+In another terminal, use the bundled client or `nc`:
+
+```sh
+build/install/keyvaluestore/bin/kvcli --port=7379
+127.0.0.1:7379> SET greeting hello world
+OK
+127.0.0.1:7379> GET greeting
+VALUE hello world
+
+printf 'PING\nSTATS\n' | nc localhost 7379
+```
+
+The protocol is described in [docs/PROTOCOL.md](docs/PROTOCOL.md). Server options:
+
+| Flag | Default | |
+|---|---|---|
+| `--port` | 7379 | 0 picks a free port |
+| `--data-dir` | `data` | |
+| `--threads` | 64 | max concurrent connections |
+| `--queue` | 0 | connections that may wait for a worker before `ERR server busy` |
+| `--fsync` | `always` | `never` is for benchmarks only and loses data on power failure |
+| `--snapshot-threshold-bytes` | 64 MiB | WAL growth that triggers a background snapshot |
 
 ## License
 
