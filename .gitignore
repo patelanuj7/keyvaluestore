@@ -1,0 +1,30 @@
+# Gradle
+.gradle/
+build/
+!gradle/wrapper/gradle-wrapper.jar
+
+# IntelliJ
+.idea/
+*.iml
+*.ipr
+*.iws
+out/
+
+# VS Code / Eclipse
+.vscode/
+.settings/
+.classpath
+.project
+bin/
+
+# macOS / Windows
+.DS_Store
+Thumbs.db
+
+# Runtime data and logs
+data/
+/*.log
+harness/*.log
+bench/*.log
+harness/runs/
+bench/results/raw/
