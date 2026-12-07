@@ -22,6 +22,12 @@ public record KeyValueLimits(int maxValueBytes) {
   /** Maximum key length in UTF-8 bytes. */
   public static final int MAX_KEY_BYTES = 256;
 
+  /**
+   * Largest value size any store may be configured with: 16 MiB. The WAL decoder uses this bound to
+   * reject implausible record lengths, so it must not depend on per-store configuration.
+   */
+  public static final int HARD_MAX_VALUE_BYTES = 16 * 1024 * 1024;
+
   /** Default maximum value size: 64 KiB. */
   public static final int DEFAULT_MAX_VALUE_BYTES = 64 * 1024;
 
@@ -29,8 +35,10 @@ public record KeyValueLimits(int maxValueBytes) {
   public static final KeyValueLimits DEFAULT = new KeyValueLimits(DEFAULT_MAX_VALUE_BYTES);
 
   public KeyValueLimits {
-    if (maxValueBytes < 0) {
-      throw new IllegalArgumentException("maxValueBytes must be >= 0: " + maxValueBytes);
+    if (maxValueBytes < 0 || maxValueBytes > HARD_MAX_VALUE_BYTES) {
+      throw new IllegalArgumentException(
+          "maxValueBytes must be between 0 and %d: %d"
+              .formatted(HARD_MAX_VALUE_BYTES, maxValueBytes));
     }
   }
 
