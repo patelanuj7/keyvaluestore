@@ -131,6 +131,27 @@ class DurableKvStoreTest {
   }
 
   @Test
+  void unsafeBufferedWalLosesAcknowledgedWritesOnACrash() throws Exception {
+    // A "crash" here: copy the files while the store is still open, then recover from the copy.
+    // The deliberately broken mode must lose writes that were acknowledged; the safe one must not.
+    for (boolean unsafe : new boolean[] {false, true}) {
+      Path live = dir.resolve(unsafe ? "unsafe" : "safe");
+      Path crashed = dir.resolve(unsafe ? "unsafe-crashed" : "safe-crashed");
+      StoreOptions options = StoreOptions.builder().unsafeBufferedWal(unsafe).build();
+      try (DurableKvStore store = DurableKvStore.open(live, options)) {
+        for (int i = 0; i < 10; i++) {
+          store.set("k" + i, "v".getBytes(UTF_8));
+        }
+        io.github.patelanuj7.keyvaluestore.testing.TestFiles.copyDirectory(live, crashed);
+      }
+      java.nio.file.Files.deleteIfExists(crashed.resolve("LOCK"));
+      try (DurableKvStore recovered = DurableKvStore.open(crashed, StoreOptions.defaults())) {
+        assertThat(recovered.size()).as("unsafe=%s", unsafe).isEqualTo(unsafe ? 0 : 10);
+      }
+    }
+  }
+
+  @Test
   void parsesFsyncModes() {
     assertThat(FsyncMode.parse("always")).isEqualTo(FsyncMode.ALWAYS);
     assertThat(FsyncMode.parse("NEVER")).isEqualTo(FsyncMode.NEVER);

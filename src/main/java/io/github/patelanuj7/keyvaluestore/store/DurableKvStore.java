@@ -146,6 +146,13 @@ public final class DurableKvStore implements KvStore {
               recovered.olderSegmentsBytes(),
               options.crashPoints(),
               options.fsyncMode() == FsyncMode.ALWAYS);
+      if (options.unsafeBufferedWal()) {
+        wal.enableUnsafeBuffering();
+        LOG.log(
+            Level.WARNING,
+            "UNSAFE BUFFERED WAL: writes are acknowledged before they reach the file and WILL be"
+                + " lost on a crash. This mode exists only to test the crash harness.");
+      }
       LOG.log(Level.INFO, "{0}: {1}", absolute, recovered.report());
       if (options.fsyncMode() != FsyncMode.ALWAYS) {
         LOG.log(

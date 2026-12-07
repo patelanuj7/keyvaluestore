@@ -2,6 +2,7 @@ package io.github.patelanuj7.keyvaluestore.wal;
 
 import io.github.patelanuj7.keyvaluestore.io.CrashPoints;
 import io.github.patelanuj7.keyvaluestore.io.FileSync;
+import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -27,6 +28,13 @@ public final class WalWriter implements Closeable {
   private final long segmentBytes;
   private final CrashPoints crashPoints;
   private final boolean forceEachAppend;
+
+  /**
+   * Records appended but not yet written to the file, in the deliberately broken buffered mode
+   * only; {@code null} otherwise. See {@link #enableUnsafeBuffering()}.
+   */
+  private ByteArrayOutputStream unsafePending;
+
   private FileChannel channel;
   private long segmentStartSeq;
   private long position;
@@ -85,6 +93,19 @@ public final class WalWriter implements Closeable {
     return writer;
   }
 
+  /**
+   * <b>Deliberately breaks durability</b>, to prove the crash harness can detect lost writes.
+   * {@link #append} then copies records into a user-space buffer and returns at once; the buffer is
+   * written to the file only when it reaches 32 KiB, on {@link #roll} and on {@link #close}. A
+   * {@code kill -9} loses everything still in the buffer, although it was acknowledged. Never
+   * enable this outside that test.
+   */
+  public void enableUnsafeBuffering() {
+    unsafePending = new ByteArrayOutputStream();
+  }
+
+  private static final int UNSAFE_BUFFER_FLUSH_BYTES = 32 * 1024;
+
   /** The newest segment as recovery left it. */
   public record Existing(Path path, long startSeq, boolean hasRecords) {}
 
@@ -101,7 +122,16 @@ public final class WalWriter implements Closeable {
       roll(record.seq());
     }
     int length = buf.remaining();
-    writeFully(buf);
+    if (unsafePending != null) {
+      unsafePending.write(buf.array(), 0, length);
+      position += length;
+      segmentHasRecords = true;
+      if (unsafePending.size() >= UNSAFE_BUFFER_FLUSH_BYTES) {
+        flushUnsafePending();
+      }
+      return length;
+    }
+    writeFully(buf, position);
     if (forceEachAppend) {
       channel.force(false);
     }
@@ -118,6 +148,7 @@ public final class WalWriter implements Closeable {
     if (!segmentHasRecords) {
       return;
     }
+    flushUnsafePending();
     channel.force(true);
     channel.close();
     closedSegmentsBytes += position;
@@ -143,6 +174,7 @@ public final class WalWriter implements Closeable {
   public void close() throws IOException {
     if (channel != null && channel.isOpen()) {
       try {
+        flushUnsafePending();
         channel.force(true);
       } finally {
         channel.close();
@@ -174,10 +206,18 @@ public final class WalWriter implements Closeable {
     segmentHasRecords = false;
   }
 
-  private void writeFully(ByteBuffer buf) throws IOException {
-    long at = position;
+  private void writeFully(ByteBuffer buf, long at) throws IOException {
     while (buf.hasRemaining()) {
       at += channel.write(buf, at);
     }
+  }
+
+  private void flushUnsafePending() throws IOException {
+    if (unsafePending == null || unsafePending.size() == 0) {
+      return;
+    }
+    byte[] bytes = unsafePending.toByteArray();
+    writeFully(ByteBuffer.wrap(bytes), position - bytes.length);
+    unsafePending.reset();
   }
 }

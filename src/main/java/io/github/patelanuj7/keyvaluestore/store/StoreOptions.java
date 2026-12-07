@@ -13,13 +13,16 @@ import java.util.Objects;
  * @param fsyncMode when WAL appends are forced to disk; anything but {@link FsyncMode#ALWAYS}
  *     weakens the durability guarantee
  * @param crashPoints test hook for simulating crashes; {@link CrashPoints#NONE} in production
+ * @param unsafeBufferedWal <b>deliberately breaks durability</b> by acknowledging writes that are
+ *     still in a user-space buffer; exists only to show that the crash harness detects lost writes
  */
 public record StoreOptions(
     KeyValueLimits limits,
     long walSegmentBytes,
     long snapshotThresholdBytes,
     FsyncMode fsyncMode,
-    CrashPoints crashPoints) {
+    CrashPoints crashPoints,
+    boolean unsafeBufferedWal) {
 
   /** Default WAL segment size: 64 MiB. */
   public static final long DEFAULT_WAL_SEGMENT_BYTES = 64L * 1024 * 1024;
@@ -55,6 +58,7 @@ public record StoreOptions(
     private long snapshotThresholdBytes = DEFAULT_SNAPSHOT_THRESHOLD_BYTES;
     private FsyncMode fsyncMode = FsyncMode.ALWAYS;
     private CrashPoints crashPoints = CrashPoints.NONE;
+    private boolean unsafeBufferedWal;
 
     private Builder() {}
 
@@ -84,9 +88,20 @@ public record StoreOptions(
       return this;
     }
 
+    /** Deliberately breaks durability; see {@link StoreOptions#unsafeBufferedWal()}. */
+    public Builder unsafeBufferedWal(boolean unsafeBufferedWal) {
+      this.unsafeBufferedWal = unsafeBufferedWal;
+      return this;
+    }
+
     public StoreOptions build() {
       return new StoreOptions(
-          limits, walSegmentBytes, snapshotThresholdBytes, fsyncMode, crashPoints);
+          limits,
+          walSegmentBytes,
+          snapshotThresholdBytes,
+          fsyncMode,
+          crashPoints,
+          unsafeBufferedWal);
     }
   }
 }

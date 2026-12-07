@@ -31,6 +31,8 @@ public final class Main {
         --fsync=always|never          fsync each write (default always; never = benchmarks only)
         --snapshot-threshold-bytes=N  WAL growth that triggers a snapshot (default 67108864, 0 = off)
         --wal-segment-bytes=N         WAL segment size (default 67108864)
+        --unsafe-buffered-wal         DELIBERATELY BROKEN: ack writes before they reach the WAL.
+                                      Only for showing that the crash harness catches lost writes.
       """;
 
   private Main() {}
@@ -62,6 +64,7 @@ public final class Main {
                     StoreOptions.DEFAULT_SNAPSHOT_THRESHOLD_BYTES))
             .walSegmentBytes(
                 longFlag(flags, "wal-segment-bytes", StoreOptions.DEFAULT_WAL_SEGMENT_BYTES))
+            .unsafeBufferedWal(flags.containsKey("unsafe-buffered-wal"))
             .build();
     ServerConfig config =
         ServerConfig.defaults()
@@ -76,6 +79,12 @@ public final class Main {
               + fsync.name().toLowerCase(java.util.Locale.ROOT)
               + " acknowledges writes before they are on disk. A power loss or OS crash WILL lose"
               + " acknowledged writes. Use this for benchmarks only.");
+    }
+
+    if (options.unsafeBufferedWal()) {
+      System.err.println(
+          "WARNING: --unsafe-buffered-wal is DELIBERATELY BROKEN and loses acknowledged writes on"
+              + " any crash. It exists only to prove the crash harness detects lost writes.");
     }
 
     DurableKvStore store = DurableKvStore.open(dataDir, options);
@@ -122,7 +131,8 @@ public final class Main {
               "idle-timeout-ms",
               "fsync",
               "snapshot-threshold-bytes",
-              "wal-segment-bytes")
+              "wal-segment-bytes",
+              "unsafe-buffered-wal")
           .contains(name)) {
         throw new IllegalArgumentException("unknown option --" + name);
       }
