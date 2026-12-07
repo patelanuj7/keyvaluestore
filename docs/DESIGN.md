@@ -339,6 +339,44 @@ runs only on Linux CI; the in-process shutdown test runs everywhere.
 Values are UTF-8 text because the line is the frame; they cannot contain CR or LF. The store itself
 holds bytes, so a length-prefixed binary command would be an additive change.
 
+## Phase 5: Crash-test harness
+
+The harness (`harness/`) runs the real server as a separate JVM, loads it with concurrent clients,
+`kill -9`s it at a random moment, restarts it on the same data directory and checks every key. Full
+details, the verification model and results are in [CRASH_TESTING.md](CRASH_TESTING.md). The design
+decisions:
+
+- **A separate process, killed for real.** An in-process "crash" (throwing, or abandoning objects)
+  still lets `finally` blocks and buffered streams run. `Process.destroyForcibly()` is `SIGKILL` on
+  Linux and `TerminateProcess` on Windows: none of the server's code runs after it, so the files are
+  exactly what a crash leaves.
+- **Values identify their writer.** Each value is `<opId>:<crc32c(key|opId)>`, so the harness can
+  tell which write produced any value it reads back, and a value for the wrong key, or a mangled
+  one, fails its checksum.
+- **A real-time model, not "last write wins".** Clients overlap on keys, so two concurrent writes to
+  one key may take effect in either order. The verifier records each write's send and reply times
+  and rejects a recovered value only if some write to that key that is *known durable*
+  (acknowledged, or observed by a client's `GET`) was sent *after* the recovered value's writer
+  replied. Writes in flight at the kill never replied, so they are always acceptable.
+- **Reads count as evidence.** If a `GET` returned a value, that write must survive the crash too.
+  This turns Guarantee 3 (no reads of non-durable data) into something the harness checks.
+- **Prove that it can fail.** `--unsafe-buffered-wal` makes the server acknowledge writes that are
+  still in a user-space buffer. The harness must report lost writes against it, and CI runs it with
+  `--expect-violation` on every push. `--fsync=never` would not work for this: the page cache
+  survives a process crash, so `kill -9` cannot see a missing fsync. That gap is what the simulated
+  file system in Phase 7 is for.
+- **Snapshots and compaction run constantly.** The harness starts the server with a 32 KiB
+  snapshot threshold and 16 KiB segments, so most kills land near a snapshot, a rename or a segment
+  deletion. In the 500-iteration run, 496 of 500 recoveries started from a snapshot.
+
+**Result:** 500 `kill -9` cycles, 697,462 acknowledged writes verified, 0 violations. The broken
+mode is caught in its first or second iteration.
+
+**A finding about the test itself:** `--fsync=never` also passes (0 violations in 50 iterations),
+and no run ever produced a torn tail. Both follow from the same fact: the page cache survives a
+process kill, so `kill -9` cannot observe missing fsyncs or torn pages. I report that rather than
+claim power-loss safety from these runs.
+
 ## Interview questions
 
 ### Phase 0
@@ -454,3 +492,30 @@ shutdown can be held up.
 **Why thread-per-connection rather than NIO?** It's the simplest correct model, and the bottleneck
 is the fsync, not the threads. NIO would add a state machine per connection to save threads; with
 JDK 21 virtual threads, the same blocking code could scale to many more connections without that.
+
+### Phase 5
+
+**How do you verify correctness when several clients write the same key at once?** Record when each
+write was sent and when its reply arrived. A recovered value is wrong only if a write to that key
+that is known durable was *sent after* the recovered value's writer *replied*: then the order is
+forced and the later write was lost. Writes that overlap in time may land in either order, and
+writes in flight at the kill are always acceptable.
+
+**How do you know the harness can catch anything?** I built a deliberately broken mode that
+acknowledges writes still sitting in a user-space buffer, and the harness reports more than a
+hundred lost writes within one or two iterations. CI runs that check on every push with
+`--expect-violation`, so if the checker ever goes blind, the build breaks.
+
+**Your harness passes with fsync turned off. Doesn't that make it useless?** It makes it honest
+about its scope. `kill -9` ends the process, but the kernel's page cache survives and flushes later,
+so a process crash cannot show a missing fsync. The harness proves the *ordering* and the recovery
+logic; power-loss behaviour needs a different tool, which is the simulated file system that drops
+unsynced data.
+
+**Why count reads as evidence of durability?** If a client saw a value, the store must never later
+"forget" it. Marking read values as durable lets the harness check Guarantee 3, no phantom reads,
+and not only lost acknowledgements.
+
+**Why run the server as a separate process rather than simulate the crash in-process?** An
+in-process crash still runs `finally` blocks, shutdown hooks and stream flushes, which can hide
+exactly the bugs you are looking for. `SIGKILL` and `TerminateProcess` run nothing.

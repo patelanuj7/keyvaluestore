@@ -6,6 +6,9 @@ A durable key-value store in plain Java 21: write-ahead log, crash recovery, sna
 compaction, a TCP server, and a crash-test harness that `kill -9`s it to prove that
 acknowledged writes are never lost.
 
+**Survives 500 `kill -9` crash cycles with 0 lost acknowledged writes** (697,462 writes verified,
+recovery p99 150 ms; [details](docs/CRASH_TESTING.md)).
+
 > **Status:** work in progress. The durable store (WAL, crash recovery, snapshots and log
 > compaction) and the TCP server are done; see [docs/DESIGN.md](docs/DESIGN.md).
 
@@ -44,6 +47,13 @@ OK
 VALUE hello world
 
 printf 'PING\nSTATS\n' | nc localhost 7379
+```
+
+Run the crash harness (it builds and launches the server itself):
+
+```sh
+./gradlew :harness:run --args="--iterations 50"
+./gradlew :harness:run --args="--iterations 10 --server-arg --unsafe-buffered-wal --expect-violation"
 ```
 
 The protocol is described in [docs/PROTOCOL.md](docs/PROTOCOL.md). Server options:
