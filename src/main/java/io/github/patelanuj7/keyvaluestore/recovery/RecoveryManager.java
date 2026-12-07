@@ -1,6 +1,6 @@
 package io.github.patelanuj7.keyvaluestore.recovery;
 
-import io.github.patelanuj7.keyvaluestore.io.FileSync;
+import io.github.patelanuj7.keyvaluestore.io.FileIO;
 import io.github.patelanuj7.keyvaluestore.snapshot.SnapshotReader;
 import io.github.patelanuj7.keyvaluestore.snapshot.Snapshots;
 import io.github.patelanuj7.keyvaluestore.store.CorruptLogException;
@@ -11,8 +11,9 @@ import io.github.patelanuj7.keyvaluestore.wal.WalSegments;
 import io.github.patelanuj7.keyvaluestore.wal.WalWriter;
 import java.io.IOException;
 import java.lang.System.Logger.Level;
-import java.nio.file.Files;
+import java.nio.channels.FileChannel;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -68,34 +69,39 @@ public final class RecoveryManager {
    * @throws CorruptLogException if the data is damaged in a way a crash cannot explain
    */
   public static Result recover(Path dir, Map<String, byte[]> map) throws IOException {
+    return recover(FileIO.real(), dir, map);
+  }
+
+  /** As {@link #recover(Path, Map)}, through {@code io}. */
+  public static Result recover(FileIO io, Path dir, Map<String, byte[]> map) throws IOException {
     long started = System.nanoTime();
-    deleteTemporaryFiles(dir);
+    deleteTemporaryFiles(io, dir);
 
     int corruptSnapshots = 0;
     long snapshotSeq = 0;
-    for (Snapshots.SnapshotFile snapshot : Snapshots.listNewestFirst(dir)) {
+    for (Snapshots.SnapshotFile snapshot : Snapshots.listNewestFirst(io, dir)) {
       try {
-        snapshotSeq = SnapshotReader.readInto(snapshot.path(), map);
+        snapshotSeq = SnapshotReader.readInto(io, snapshot.path(), map);
         break;
       } catch (CorruptLogException e) {
         map.clear();
         corruptSnapshots++;
         Path aside = dir.resolve(Snapshots.corruptFileName(snapshot.lastSeq()));
         LOG.log(Level.ERROR, "snapshot failed verification, moving it to " + aside, e);
-        FileSync.atomicMove(snapshot.path(), aside);
-        FileSync.fsyncDirectory(dir);
+        io.atomicMove(snapshot.path(), aside);
+        io.fsyncDirectory(dir);
       }
     }
     long snapshotEntries = map.size();
 
-    WalReplay wal = replayWal(dir, snapshotSeq, map);
+    WalReplay wal = replayWal(io, dir, snapshotSeq, map);
     long lastSeq = Math.max(snapshotSeq, wal.lastSeq);
     WalWriter.Existing newest = wal.newest;
     long olderBytes = wal.olderBytes;
     if (newest != null && wal.lastSeq < snapshotSeq) {
       // The WAL ends before the snapshot does (possible only if its tail was truncated). Appending
       // seq snapshotSeq + 1 to that segment would leave a gap inside it, so start a new segment.
-      olderBytes += Files.size(newest.path());
+      olderBytes += io.size(newest.path());
       newest = null;
     }
 
@@ -122,15 +128,15 @@ public final class RecoveryManager {
     WalWriter.Existing newest;
   }
 
-  private static WalReplay replayWal(Path dir, long snapshotSeq, Map<String, byte[]> map)
+  private static WalReplay replayWal(FileIO io, Path dir, long snapshotSeq, Map<String, byte[]> map)
       throws IOException {
-    List<WalSegments.SegmentFile> segments = new ArrayList<>(WalSegments.list(dir));
+    List<WalSegments.SegmentFile> segments = new ArrayList<>(WalSegments.list(io, dir));
     WalReplay out = new WalReplay();
 
     // Segments wholly covered by the snapshot are kept only as a fallback; skip them.
     int first = 0;
     while (first + 1 < segments.size() && segments.get(first + 1).startSeq() <= snapshotSeq + 1) {
-      out.olderBytes += Files.size(segments.get(first).path());
+      out.olderBytes += io.size(segments.get(first).path());
       first++;
     }
     if (!segments.isEmpty() && segments.get(first).startSeq() > snapshotSeq + 1) {
@@ -146,7 +152,7 @@ public final class RecoveryManager {
       WalSegments.SegmentFile segment = segments.get(i);
       Path path = segment.path();
       boolean isNewest = i == segments.size() - 1;
-      long size = Files.size(path);
+      long size = io.size(path);
 
       if (size < WalSegmentHeader.BYTES) {
         // Segments are created by atomic rename after their header is fsynced, so a short one
@@ -156,8 +162,8 @@ public final class RecoveryManager {
           throw new CorruptLogException(path, 0, "segment shorter than its header");
         }
         LOG.log(Level.WARNING, "deleting newest WAL segment {0}: only {1} bytes", path, size);
-        Files.delete(path);
-        FileSync.fsyncDirectory(dir);
+        io.delete(path);
+        io.fsyncDirectory(dir);
         out.truncated += size;
         break;
       }
@@ -165,6 +171,7 @@ public final class RecoveryManager {
       long[] applied = {0};
       WalSegmentReader.Scan scan =
           WalSegmentReader.scan(
+              io,
               path,
               record -> {
                 if (record.seq() > snapshotSeq) {
@@ -193,7 +200,7 @@ public final class RecoveryManager {
             lost,
             scan.validLength(),
             scan.tornReason());
-        FileSync.truncate(path, scan.validLength());
+        truncate(io, path, scan.validLength());
         out.truncated += lost;
       }
 
@@ -218,15 +225,23 @@ public final class RecoveryManager {
     }
   }
 
-  private static void deleteTemporaryFiles(Path dir) throws IOException {
-    List<Path> leftovers = new ArrayList<>(WalSegments.listTemporary(dir));
-    leftovers.addAll(Snapshots.listTemporary(dir));
+  private static void deleteTemporaryFiles(FileIO io, Path dir) throws IOException {
+    List<Path> leftovers = new ArrayList<>(WalSegments.listTemporary(io, dir));
+    leftovers.addAll(Snapshots.listTemporary(io, dir));
     for (Path tmp : leftovers) {
       LOG.log(Level.INFO, "deleting unfinished file {0}", tmp);
-      Files.delete(tmp);
+      io.delete(tmp);
     }
     if (!leftovers.isEmpty()) {
-      FileSync.fsyncDirectory(dir);
+      io.fsyncDirectory(dir);
+    }
+  }
+
+  /** Truncates {@code file} to {@code length} bytes and forces the change to disk. */
+  private static void truncate(FileIO io, Path file, long length) throws IOException {
+    try (FileChannel channel = io.open(file, StandardOpenOption.WRITE)) {
+      channel.truncate(length);
+      channel.force(true);
     }
   }
 }

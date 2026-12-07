@@ -1,13 +1,12 @@
 package io.github.patelanuj7.keyvaluestore.wal;
 
 import io.github.patelanuj7.keyvaluestore.io.CrashPoints;
-import io.github.patelanuj7.keyvaluestore.io.FileSync;
+import io.github.patelanuj7.keyvaluestore.io.FileIO;
 import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 
@@ -24,6 +23,7 @@ import java.nio.file.StandardOpenOption;
  */
 public final class WalWriter implements Closeable {
 
+  private final FileIO io;
   private final Path dir;
   private final long segmentBytes;
   private final CrashPoints crashPoints;
@@ -40,7 +40,8 @@ public final class WalWriter implements Closeable {
   private boolean segmentHasRecords;
   private long closedSegmentsBytes;
 
-  private WalWriter(Path dir, long segmentBytes, CrashPoints crashPoints) {
+  private WalWriter(FileIO io, Path dir, long segmentBytes, CrashPoints crashPoints) {
+    this.io = io;
     this.dir = dir;
     this.segmentBytes = segmentBytes;
     this.crashPoints = crashPoints;
@@ -56,11 +57,16 @@ public final class WalWriter implements Closeable {
   public static WalWriter open(
       Path dir, long segmentBytes, Existing last, long nextSeq, long otherSegmentsBytes)
       throws IOException {
-    return open(dir, segmentBytes, last, nextSeq, otherSegmentsBytes, CrashPoints.NONE);
+    return open(
+        FileIO.real(), dir, segmentBytes, last, nextSeq, otherSegmentsBytes, CrashPoints.NONE);
   }
 
-  /** As {@link #open(Path, long, Existing, long, long)}, with crash points for tests. */
+  /**
+   * As {@link #open(Path, long, Existing, long, long)}, through {@code io} and with crash points
+   * for tests.
+   */
   public static WalWriter open(
+      FileIO io,
       Path dir,
       long segmentBytes,
       Existing last,
@@ -71,12 +77,12 @@ public final class WalWriter implements Closeable {
     if (segmentBytes < WalSegmentHeader.BYTES) {
       throw new IllegalArgumentException("segment size too small: " + segmentBytes);
     }
-    WalWriter writer = new WalWriter(dir, segmentBytes, crashPoints);
+    WalWriter writer = new WalWriter(io, dir, segmentBytes, crashPoints);
     writer.closedSegmentsBytes = otherSegmentsBytes;
     if (last == null) {
       writer.createSegment(nextSeq);
     } else {
-      writer.channel = FileChannel.open(last.path(), StandardOpenOption.WRITE);
+      writer.channel = io.open(last.path(), StandardOpenOption.WRITE);
       writer.segmentStartSeq = last.startSeq();
       writer.position = writer.channel.size();
       writer.segmentHasRecords = last.hasRecords();
@@ -202,7 +208,7 @@ public final class WalWriter implements Closeable {
     Path target = dir.resolve(WalSegments.fileName(startSeq));
     Path tmp = dir.resolve(WalSegments.fileName(startSeq) + WalSegments.TMP_SUFFIX);
     try (FileChannel ch =
-        FileChannel.open(
+        io.open(
             tmp,
             StandardOpenOption.CREATE,
             StandardOpenOption.TRUNCATE_EXISTING,
@@ -214,11 +220,11 @@ public final class WalWriter implements Closeable {
       ch.force(true);
     }
     crashPoints.hit(CrashPoints.WAL_SEGMENT_BEFORE_RENAME);
-    FileSync.atomicMove(tmp, target);
-    FileSync.fsyncDirectory(dir);
-    channel = FileChannel.open(target, StandardOpenOption.WRITE);
+    io.atomicMove(tmp, target);
+    io.fsyncDirectory(dir);
+    channel = io.open(target, StandardOpenOption.WRITE);
     segmentStartSeq = startSeq;
-    position = Files.size(target);
+    position = channel.size();
     segmentHasRecords = false;
   }
 

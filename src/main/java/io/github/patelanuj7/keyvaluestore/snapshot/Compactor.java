@@ -1,10 +1,9 @@
 package io.github.patelanuj7.keyvaluestore.snapshot;
 
 import io.github.patelanuj7.keyvaluestore.io.CrashPoints;
-import io.github.patelanuj7.keyvaluestore.io.FileSync;
+import io.github.patelanuj7.keyvaluestore.io.FileIO;
 import io.github.patelanuj7.keyvaluestore.wal.WalSegments;
 import java.io.IOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 
@@ -31,11 +30,11 @@ public final class Compactor {
   public record Result(int snapshotsDeleted, int segmentsDeleted, long walBytesDeleted) {}
 
   /** Deletes unneeded snapshots and WAL segments in {@code dir}, then fsyncs the directory. */
-  public static Result compact(Path dir, CrashPoints crashPoints) throws IOException {
-    List<Snapshots.SnapshotFile> snapshots = Snapshots.listNewestFirst(dir);
+  public static Result compact(FileIO io, Path dir, CrashPoints crashPoints) throws IOException {
+    List<Snapshots.SnapshotFile> snapshots = Snapshots.listNewestFirst(io, dir);
     int snapshotsDeleted = 0;
     for (int i = SNAPSHOTS_TO_KEEP; i < snapshots.size(); i++) {
-      Files.delete(snapshots.get(i).path());
+      io.delete(snapshots.get(i).path());
       snapshotsDeleted++;
       if (snapshotsDeleted == 1) {
         crashPoints.hit(CrashPoints.DURING_SNAPSHOT_DELETE);
@@ -44,7 +43,7 @@ public final class Compactor {
 
     long horizon =
         snapshots.size() >= SNAPSHOTS_TO_KEEP ? snapshots.get(SNAPSHOTS_TO_KEEP - 1).lastSeq() : 0;
-    List<WalSegments.SegmentFile> segments = WalSegments.list(dir);
+    List<WalSegments.SegmentFile> segments = WalSegments.list(io, dir);
     int segmentsDeleted = 0;
     long bytesDeleted = 0;
     // Segment i holds seqs [start(i), start(i+1) - 1]; it is covered if start(i+1) <= horizon + 1.
@@ -54,8 +53,8 @@ public final class Compactor {
         break;
       }
       Path segment = segments.get(i).path();
-      long size = Files.size(segment);
-      Files.delete(segment);
+      long size = io.size(segment);
+      io.delete(segment);
       bytesDeleted += size;
       segmentsDeleted++;
       if (segmentsDeleted == 1) {
@@ -64,7 +63,7 @@ public final class Compactor {
     }
     crashPoints.hit(CrashPoints.AFTER_SEGMENT_DELETE);
     if (snapshotsDeleted > 0 || segmentsDeleted > 0) {
-      FileSync.fsyncDirectory(dir);
+      io.fsyncDirectory(dir);
     }
     return new Result(snapshotsDeleted, segmentsDeleted, bytesDeleted);
   }

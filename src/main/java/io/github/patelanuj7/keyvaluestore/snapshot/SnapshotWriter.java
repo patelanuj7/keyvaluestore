@@ -3,7 +3,7 @@ package io.github.patelanuj7.keyvaluestore.snapshot;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 import io.github.patelanuj7.keyvaluestore.io.CrashPoints;
-import io.github.patelanuj7.keyvaluestore.io.FileSync;
+import io.github.patelanuj7.keyvaluestore.io.FileIO;
 import java.io.BufferedOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -49,11 +49,18 @@ public final class SnapshotWriter {
   public static SnapshotInfo write(
       Path dir, long lastSeq, Map<String, byte[]> entries, CrashPoints crashPoints)
       throws IOException {
+    return write(FileIO.real(), dir, lastSeq, entries, crashPoints);
+  }
+
+  /** As {@link #write(Path, long, Map, CrashPoints)}, through {@code io}. */
+  public static SnapshotInfo write(
+      FileIO io, Path dir, long lastSeq, Map<String, byte[]> entries, CrashPoints crashPoints)
+      throws IOException {
     Path tmp = dir.resolve(Snapshots.tmpFileName(lastSeq));
     Path target = dir.resolve(Snapshots.fileName(lastSeq));
     long size;
     try (FileChannel channel =
-        FileChannel.open(
+        io.open(
             tmp,
             StandardOpenOption.CREATE,
             StandardOpenOption.TRUNCATE_EXISTING,
@@ -86,9 +93,9 @@ public final class SnapshotWriter {
       size = channel.size();
     }
     crashPoints.hit(CrashPoints.BEFORE_RENAME);
-    FileSync.atomicMove(tmp, target);
+    io.atomicMove(tmp, target);
     crashPoints.hit(CrashPoints.AFTER_RENAME_BEFORE_DIR_FSYNC);
-    FileSync.fsyncDirectory(dir);
+    io.fsyncDirectory(dir);
     return new SnapshotInfo(target, lastSeq, entries.size(), size);
   }
 }

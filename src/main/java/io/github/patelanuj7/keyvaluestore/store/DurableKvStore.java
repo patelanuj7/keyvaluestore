@@ -1,8 +1,7 @@
 package io.github.patelanuj7.keyvaluestore.store;
 
 import io.github.patelanuj7.keyvaluestore.io.CrashPoints;
-import io.github.patelanuj7.keyvaluestore.io.DirectoryLock;
-import io.github.patelanuj7.keyvaluestore.io.FileSync;
+import io.github.patelanuj7.keyvaluestore.io.FileIO;
 import io.github.patelanuj7.keyvaluestore.recovery.RecoveryManager;
 import io.github.patelanuj7.keyvaluestore.recovery.RecoveryReport;
 import io.github.patelanuj7.keyvaluestore.snapshot.Compactor;
@@ -10,9 +9,9 @@ import io.github.patelanuj7.keyvaluestore.snapshot.SnapshotInfo;
 import io.github.patelanuj7.keyvaluestore.snapshot.SnapshotWriter;
 import io.github.patelanuj7.keyvaluestore.wal.WalRecord;
 import io.github.patelanuj7.keyvaluestore.wal.WalWriter;
+import java.io.Closeable;
 import java.io.IOException;
 import java.lang.System.Logger.Level;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -75,7 +74,8 @@ public final class DurableKvStore implements KvStore {
   private final Path dir;
   private final StoreOptions options;
   private final CrashPoints crashPoints;
-  private final DirectoryLock dirLock;
+  private final FileIO io;
+  private final Closeable dirLock;
   private final ConcurrentHashMap<String, byte[]> map;
   private final ReentrantLock writeLock = new ReentrantLock();
   private final WalWriter wal;
@@ -104,13 +104,14 @@ public final class DurableKvStore implements KvStore {
   private DurableKvStore(
       Path dir,
       StoreOptions options,
-      DirectoryLock dirLock,
+      Closeable dirLock,
       ConcurrentHashMap<String, byte[]> map,
       WalWriter wal,
       RecoveryManager.Result recovered) {
     this.dir = dir;
     this.options = options;
     this.crashPoints = options.crashPoints();
+    this.io = options.fileIO();
     this.dirLock = dirLock;
     this.map = map;
     this.wal = wal;
@@ -150,17 +151,19 @@ public final class DurableKvStore implements KvStore {
   public static DurableKvStore open(Path dir, StoreOptions options) {
     Objects.requireNonNull(options, "options");
     Path absolute = dir.toAbsolutePath();
+    FileIO io = options.fileIO();
     try {
-      createDirectoryDurably(absolute);
+      createDirectoryDurably(io, absolute);
     } catch (IOException e) {
       throw new StorageException("cannot create data directory " + absolute, e);
     }
-    DirectoryLock lock = DirectoryLock.acquire(absolute);
+    Closeable lock = io.lockDirectory(absolute);
     try {
       ConcurrentHashMap<String, byte[]> map = new ConcurrentHashMap<>();
-      RecoveryManager.Result recovered = RecoveryManager.recover(absolute, map);
+      RecoveryManager.Result recovered = RecoveryManager.recover(io, absolute, map);
       WalWriter wal =
           WalWriter.open(
+              io,
               absolute,
               options.walSegmentBytes(),
               recovered.newestSegment(),
@@ -186,8 +189,8 @@ public final class DurableKvStore implements KvStore {
       } catch (IOException suppressed) {
         e.addSuppressed(suppressed);
       }
-      if (e instanceof IOException io) {
-        throw new StorageException("cannot open store in " + absolute, io);
+      if (e instanceof IOException ioe) {
+        throw new StorageException("cannot open store in " + absolute, ioe);
       }
       throw (RuntimeException) e;
     }
@@ -442,10 +445,10 @@ public final class DurableKvStore implements KvStore {
     }
 
     try {
-      SnapshotInfo info = SnapshotWriter.write(dir, seq, copy, crashPoints);
+      SnapshotInfo info = SnapshotWriter.write(io, dir, seq, copy, crashPoints);
       lastSnapshotSeq = seq;
       snapshotsTaken.incrementAndGet();
-      Compactor.Result compacted = Compactor.compact(dir, crashPoints);
+      Compactor.Result compacted = Compactor.compact(io, dir, crashPoints);
       writeLock.lock();
       try {
         wal.forgetDeletedBytes(compacted.walBytesDeleted());
@@ -485,14 +488,14 @@ public final class DurableKvStore implements KvStore {
     }
   }
 
-  private static void createDirectoryDurably(Path dir) throws IOException {
-    if (Files.isDirectory(dir)) {
+  private static void createDirectoryDurably(FileIO io, Path dir) throws IOException {
+    if (io.isDirectory(dir)) {
       return;
     }
-    Files.createDirectories(dir);
+    io.createDirectories(dir);
     Path parent = dir.getParent();
     if (parent != null) {
-      FileSync.fsyncDirectory(parent);
+      io.fsyncDirectory(parent);
     }
   }
 }

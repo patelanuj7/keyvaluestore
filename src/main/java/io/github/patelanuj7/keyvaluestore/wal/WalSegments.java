@@ -1,7 +1,7 @@
 package io.github.patelanuj7.keyvaluestore.wal;
 
+import io.github.patelanuj7.keyvaluestore.io.FileIO;
 import java.io.IOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -9,7 +9,6 @@ import java.util.List;
 import java.util.OptionalLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.stream.Stream;
 
 /**
  * Naming and discovery of WAL segment files: {@code wal-<startSeq, 20 digits>.log}. The zero
@@ -39,12 +38,15 @@ public final class WalSegments {
 
   /** Lists the segment files in {@code dir} in ascending start-seq order. */
   public static List<SegmentFile> list(Path dir) throws IOException {
+    return list(FileIO.real(), dir);
+  }
+
+  /** As {@link #list(Path)}, through {@code io}. */
+  public static List<SegmentFile> list(FileIO io, Path dir) throws IOException {
     List<SegmentFile> segments = new ArrayList<>();
-    try (Stream<Path> files = Files.list(dir)) {
-      files.forEach(
-          p ->
-              parseStartSeq(p.getFileName().toString())
-                  .ifPresent(seq -> segments.add(new SegmentFile(p, seq))));
+    for (Path p : io.list(dir)) {
+      parseStartSeq(p.getFileName().toString())
+          .ifPresent(seq -> segments.add(new SegmentFile(p, seq)));
     }
     segments.sort(Comparator.comparingLong(SegmentFile::startSeq));
     return segments;
@@ -52,16 +54,19 @@ public final class WalSegments {
 
   /** Lists leftover {@code wal-*.log.tmp} files from segment creations that never finished. */
   public static List<Path> listTemporary(Path dir) throws IOException {
-    try (Stream<Path> files = Files.list(dir)) {
-      return files
-          .filter(
-              p -> {
-                String name = p.getFileName().toString();
-                return name.endsWith(TMP_SUFFIX)
-                    && parseStartSeq(name.substring(0, name.length() - TMP_SUFFIX.length()))
-                        .isPresent();
-              })
-          .toList();
-    }
+    return listTemporary(FileIO.real(), dir);
+  }
+
+  /** As {@link #listTemporary(Path)}, through {@code io}. */
+  public static List<Path> listTemporary(FileIO io, Path dir) throws IOException {
+    return io.list(dir).stream()
+        .filter(
+            p -> {
+              String name = p.getFileName().toString();
+              return name.endsWith(TMP_SUFFIX)
+                  && parseStartSeq(name.substring(0, name.length() - TMP_SUFFIX.length()))
+                      .isPresent();
+            })
+        .toList();
   }
 }

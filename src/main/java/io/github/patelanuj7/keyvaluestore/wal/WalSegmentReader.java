@@ -1,5 +1,6 @@
 package io.github.patelanuj7.keyvaluestore.wal;
 
+import io.github.patelanuj7.keyvaluestore.io.FileIO;
 import io.github.patelanuj7.keyvaluestore.store.CorruptLogException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -54,7 +55,12 @@ public final class WalSegmentReader {
    *     is followed by a valid one
    */
   public static Scan scan(Path file, Consumer<WalRecord> sink) throws IOException {
-    ByteBuffer buf = readFully(file);
+    return scan(FileIO.real(), file, sink);
+  }
+
+  /** As {@link #scan(Path, Consumer)}, through {@code io}. */
+  public static Scan scan(FileIO io, Path file, Consumer<WalRecord> sink) throws IOException {
+    ByteBuffer buf = readFully(io, file);
     WalSegmentHeader header =
         WalSegmentHeader.decode(buf)
             .orElseThrow(() -> new CorruptLogException(file, 0, "invalid segment header"));
@@ -117,8 +123,8 @@ public final class WalSegmentReader {
     return -1;
   }
 
-  private static ByteBuffer readFully(Path file) throws IOException {
-    try (FileChannel channel = FileChannel.open(file, StandardOpenOption.READ)) {
+  private static ByteBuffer readFully(FileIO io, Path file) throws IOException {
+    try (FileChannel channel = io.open(file, StandardOpenOption.READ)) {
       long size = channel.size();
       if (size > Integer.MAX_VALUE - 8) {
         throw new CorruptLogException(file, 0, "segment too large: " + size + " bytes");

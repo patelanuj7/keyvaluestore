@@ -1,7 +1,7 @@
 package io.github.patelanuj7.keyvaluestore.snapshot;
 
+import io.github.patelanuj7.keyvaluestore.io.FileIO;
 import java.io.IOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -9,7 +9,6 @@ import java.util.List;
 import java.util.OptionalLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.stream.Stream;
 
 /**
  * Naming and discovery of snapshot files: {@code snapshot-<lastSeq, 20 digits>.snap}, written via
@@ -45,12 +44,15 @@ public final class Snapshots {
 
   /** Lists completed snapshots, newest (highest last seq) first. */
   public static List<SnapshotFile> listNewestFirst(Path dir) throws IOException {
+    return listNewestFirst(FileIO.real(), dir);
+  }
+
+  /** As {@link #listNewestFirst(Path)}, through {@code io}. */
+  public static List<SnapshotFile> listNewestFirst(FileIO io, Path dir) throws IOException {
     List<SnapshotFile> result = new ArrayList<>();
-    try (Stream<Path> files = Files.list(dir)) {
-      files.forEach(
-          p ->
-              parseLastSeq(p.getFileName().toString())
-                  .ifPresent(seq -> result.add(new SnapshotFile(p, seq))));
+    for (Path p : io.list(dir)) {
+      parseLastSeq(p.getFileName().toString())
+          .ifPresent(seq -> result.add(new SnapshotFile(p, seq)));
     }
     result.sort(Comparator.comparingLong(SnapshotFile::lastSeq).reversed());
     return result;
@@ -58,8 +60,13 @@ public final class Snapshots {
 
   /** Lists {@code .tmp} files left by snapshots that never reached their rename. */
   public static List<Path> listTemporary(Path dir) throws IOException {
-    try (Stream<Path> files = Files.list(dir)) {
-      return files.filter(p -> TMP.matcher(p.getFileName().toString()).matches()).toList();
-    }
+    return listTemporary(FileIO.real(), dir);
+  }
+
+  /** As {@link #listTemporary(Path)}, through {@code io}. */
+  public static List<Path> listTemporary(FileIO io, Path dir) throws IOException {
+    return io.list(dir).stream()
+        .filter(p -> TMP.matcher(p.getFileName().toString()).matches())
+        .toList();
   }
 }

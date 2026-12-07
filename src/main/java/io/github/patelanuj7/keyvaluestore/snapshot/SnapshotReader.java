@@ -2,6 +2,7 @@ package io.github.patelanuj7.keyvaluestore.snapshot;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 
+import io.github.patelanuj7.keyvaluestore.io.FileIO;
 import io.github.patelanuj7.keyvaluestore.store.CorruptLogException;
 import io.github.patelanuj7.keyvaluestore.store.KeyValueLimits;
 import java.io.BufferedInputStream;
@@ -9,8 +10,9 @@ import java.io.DataInputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
-import java.nio.file.Files;
+import java.nio.channels.Channels;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.zip.CRC32C;
@@ -32,7 +34,12 @@ public final class SnapshotReader {
    * @throws CorruptLogException if the file is truncated, malformed, or fails its checksum
    */
   public static long readInto(Path file, Map<String, byte[]> target) throws IOException {
-    long size = Files.size(file);
+    return readInto(FileIO.real(), file, target);
+  }
+
+  /** As {@link #readInto(Path, Map)}, through {@code io}. */
+  public static long readInto(FileIO io, Path file, Map<String, byte[]> target) throws IOException {
+    long size = io.size(file);
     long expectedSeq =
         Snapshots.parseLastSeq(file.getFileName().toString())
             .orElseThrow(() -> new CorruptLogException(file, 0, "not a snapshot file name"));
@@ -41,7 +48,9 @@ public final class SnapshotReader {
     }
     long bodyBytes = size - SnapshotWriter.FOOTER_BYTES;
     CRC32C crc = new CRC32C();
-    try (InputStream raw = new BufferedInputStream(Files.newInputStream(file), 1 << 16)) {
+    try (InputStream raw =
+        new BufferedInputStream(
+            Channels.newInputStream(io.open(file, StandardOpenOption.READ)), 1 << 16)) {
       DataInputStream in = new DataInputStream(new CheckedInputStream(raw, crc));
       byte[] magic = new byte[SnapshotWriter.MAGIC.length];
       in.readFully(magic);

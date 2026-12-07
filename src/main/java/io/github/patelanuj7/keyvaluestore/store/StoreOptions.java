@@ -1,6 +1,7 @@
 package io.github.patelanuj7.keyvaluestore.store;
 
 import io.github.patelanuj7.keyvaluestore.io.CrashPoints;
+import io.github.patelanuj7.keyvaluestore.io.FileIO;
 import java.util.Objects;
 
 /**
@@ -13,6 +14,8 @@ import java.util.Objects;
  * @param fsyncMode when WAL appends are forced to disk; anything but {@link FsyncMode#ALWAYS}
  *     weakens the durability guarantee
  * @param crashPoints test hook for simulating crashes; {@link CrashPoints#NONE} in production
+ * @param fileIO the file system to use; {@link FileIO#real()} in production, a simulated one in
+ *     power-loss tests
  * @param unsafeBufferedWal <b>deliberately breaks durability</b> by acknowledging writes that are
  *     still in a user-space buffer; exists only to show that the crash harness detects lost writes
  */
@@ -22,6 +25,7 @@ public record StoreOptions(
     long snapshotThresholdBytes,
     FsyncMode fsyncMode,
     CrashPoints crashPoints,
+    FileIO fileIO,
     boolean unsafeBufferedWal) {
 
   /** Default WAL segment size: 64 MiB. */
@@ -34,6 +38,7 @@ public record StoreOptions(
     Objects.requireNonNull(limits, "limits");
     Objects.requireNonNull(fsyncMode, "fsyncMode");
     Objects.requireNonNull(crashPoints, "crashPoints");
+    Objects.requireNonNull(fileIO, "fileIO");
     if (walSegmentBytes < 1024) {
       throw new IllegalArgumentException("walSegmentBytes must be >= 1024: " + walSegmentBytes);
     }
@@ -58,6 +63,7 @@ public record StoreOptions(
     private long snapshotThresholdBytes = DEFAULT_SNAPSHOT_THRESHOLD_BYTES;
     private FsyncMode fsyncMode = FsyncMode.ALWAYS;
     private CrashPoints crashPoints = CrashPoints.NONE;
+    private FileIO fileIO = FileIO.real();
     private boolean unsafeBufferedWal;
 
     private Builder() {}
@@ -88,6 +94,11 @@ public record StoreOptions(
       return this;
     }
 
+    public Builder fileIO(FileIO fileIO) {
+      this.fileIO = fileIO;
+      return this;
+    }
+
     /** Deliberately breaks durability; see {@link StoreOptions#unsafeBufferedWal()}. */
     public Builder unsafeBufferedWal(boolean unsafeBufferedWal) {
       this.unsafeBufferedWal = unsafeBufferedWal;
@@ -101,6 +112,7 @@ public record StoreOptions(
           snapshotThresholdBytes,
           fsyncMode,
           crashPoints,
+          fileIO,
           unsafeBufferedWal);
     }
   }
