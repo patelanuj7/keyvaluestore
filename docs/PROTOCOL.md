@@ -54,6 +54,9 @@ the frame. Binary or multi-line values would need a length-prefixed variant
 | `snapshot_seq` | last seq covered by the newest snapshot |
 | `snapshots` | snapshots written since the server started |
 | `recovery_ms` | time the last startup spent recovering |
+| `recovery_snapshot_seq` | last seq of the snapshot loaded at startup (0 if none) |
+| `recovery_records` | WAL records replayed at startup |
+| `recovery_truncated_bytes` | bytes of torn WAL tail removed at startup |
 | `connections` | connections currently being served |
 | `accepted` | connections accepted since start |
 | `rejected` | connections refused with `ERR server busy` |

@@ -55,14 +55,19 @@ final class CommandExecutor {
   }
 
   private String stats() {
-    return "keys=%d seq=%d wal_bytes=%d snapshot_seq=%d snapshots=%d recovery_ms=%d %s"
+    var recovery = store.recoveryReport();
+    return ("keys=%d seq=%d wal_bytes=%d snapshot_seq=%d snapshots=%d recovery_ms=%d"
+            + " recovery_snapshot_seq=%d recovery_records=%d recovery_truncated_bytes=%d %s")
         .formatted(
             store.size(),
             store.lastSeq(),
             store.walBytes(),
             store.lastSnapshotSeq(),
             store.snapshotsTaken(),
-            store.recoveryReport().duration().toMillis(),
+            recovery.duration().toMillis(),
+            recovery.snapshotLastSeq(),
+            recovery.recordsReplayed(),
+            recovery.bytesTruncated(),
             serverStats.get());
   }
 }
