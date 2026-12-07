@@ -26,16 +26,18 @@ public final class WalWriter implements Closeable {
   private final Path dir;
   private final long segmentBytes;
   private final CrashPoints crashPoints;
+  private final boolean forceEachAppend;
   private FileChannel channel;
   private long segmentStartSeq;
   private long position;
   private boolean segmentHasRecords;
   private long closedSegmentsBytes;
 
-  private WalWriter(Path dir, long segmentBytes, CrashPoints crashPoints) {
+  private WalWriter(Path dir, long segmentBytes, CrashPoints crashPoints, boolean forceEachAppend) {
     this.dir = dir;
     this.segmentBytes = segmentBytes;
     this.crashPoints = crashPoints;
+    this.forceEachAppend = forceEachAppend;
   }
 
   /**
@@ -48,22 +50,29 @@ public final class WalWriter implements Closeable {
   public static WalWriter open(
       Path dir, long segmentBytes, Existing last, long nextSeq, long otherSegmentsBytes)
       throws IOException {
-    return open(dir, segmentBytes, last, nextSeq, otherSegmentsBytes, CrashPoints.NONE);
+    return open(dir, segmentBytes, last, nextSeq, otherSegmentsBytes, CrashPoints.NONE, true);
   }
 
-  /** As {@link #open(Path, long, Existing, long, long)}, with crash points for tests. */
+  /**
+   * As {@link #open(Path, long, Existing, long, long)}, with crash points for tests and a switch to
+   * turn off the per-append fsync.
+   *
+   * @param forceEachAppend if {@code false}, {@link #append} does not fsync and records are durable
+   *     only after {@link #roll} or {@link #close}; this breaks the durability guarantee
+   */
   public static WalWriter open(
       Path dir,
       long segmentBytes,
       Existing last,
       long nextSeq,
       long otherSegmentsBytes,
-      CrashPoints crashPoints)
+      CrashPoints crashPoints,
+      boolean forceEachAppend)
       throws IOException {
     if (segmentBytes < WalSegmentHeader.BYTES) {
       throw new IllegalArgumentException("segment size too small: " + segmentBytes);
     }
-    WalWriter writer = new WalWriter(dir, segmentBytes, crashPoints);
+    WalWriter writer = new WalWriter(dir, segmentBytes, crashPoints, forceEachAppend);
     writer.closedSegmentsBytes = otherSegmentsBytes;
     if (last == null) {
       writer.createSegment(nextSeq);
@@ -93,7 +102,9 @@ public final class WalWriter implements Closeable {
     }
     int length = buf.remaining();
     writeFully(buf);
-    channel.force(false);
+    if (forceEachAppend) {
+      channel.force(false);
+    }
     position += length;
     segmentHasRecords = true;
     return length;

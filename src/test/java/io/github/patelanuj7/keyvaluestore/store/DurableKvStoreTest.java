@@ -120,6 +120,25 @@ class DurableKvStoreTest {
   }
 
   @Test
+  void fsyncNeverStillPersistsAcrossACleanClose() {
+    StoreOptions never = StoreOptions.builder().fsyncMode(FsyncMode.NEVER).build();
+    try (DurableKvStore store = DurableKvStore.open(dir, never)) {
+      store.set("k", "v".getBytes(UTF_8));
+    }
+    try (DurableKvStore store = open()) {
+      assertThat(store.get("k").orElseThrow()).isEqualTo("v".getBytes(UTF_8));
+    }
+  }
+
+  @Test
+  void parsesFsyncModes() {
+    assertThat(FsyncMode.parse("always")).isEqualTo(FsyncMode.ALWAYS);
+    assertThat(FsyncMode.parse("NEVER")).isEqualTo(FsyncMode.NEVER);
+    assertThatThrownBy(() -> FsyncMode.parse("sometimes"))
+        .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
   void operationsAfterCloseFail() {
     DurableKvStore store = open();
     store.close();

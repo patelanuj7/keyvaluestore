@@ -144,8 +144,15 @@ public final class DurableKvStore implements KvStore {
               recovered.newestSegment(),
               recovered.lastSeq() + 1,
               recovered.olderSegmentsBytes(),
-              options.crashPoints());
+              options.crashPoints(),
+              options.fsyncMode() == FsyncMode.ALWAYS);
       LOG.log(Level.INFO, "{0}: {1}", absolute, recovered.report());
+      if (options.fsyncMode() != FsyncMode.ALWAYS) {
+        LOG.log(
+            Level.WARNING,
+            "fsync mode is {0}: acknowledged writes can be lost on power failure",
+            options.fsyncMode());
+      }
       return new DurableKvStore(absolute, options, lock, map, wal, recovered);
     } catch (IOException | RuntimeException e) {
       try {
@@ -168,7 +175,9 @@ public final class DurableKvStore implements KvStore {
     return value == null ? Optional.empty() : Optional.of(value.clone());
   }
 
-  /** {@inheritDoc} Returns only after the write is durable on disk. */
+  /**
+   * {@inheritDoc} Returns only after the write is durable on disk (with {@link FsyncMode#ALWAYS}).
+   */
   @Override
   public void set(String key, byte[] value) {
     KeyValueLimits.validateKey(key);
@@ -187,8 +196,8 @@ public final class DurableKvStore implements KvStore {
   }
 
   /**
-   * {@inheritDoc} Returns only after the delete is durable on disk. Deleting a key that does not
-   * exist writes nothing to the log.
+   * {@inheritDoc} Returns only after the delete is durable on disk (with {@link FsyncMode#ALWAYS}).
+   * Deleting a key that does not exist writes nothing to the log.
    */
   @Override
   public boolean delete(String key) {

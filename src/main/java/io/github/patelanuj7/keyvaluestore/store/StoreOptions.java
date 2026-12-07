@@ -10,12 +10,15 @@ import java.util.Objects;
  * @param walSegmentBytes size at which the WAL rolls over to a new segment
  * @param snapshotThresholdBytes WAL bytes written since the last snapshot that trigger a new one in
  *     the background; 0 disables automatic snapshots
+ * @param fsyncMode when WAL appends are forced to disk; anything but {@link FsyncMode#ALWAYS}
+ *     weakens the durability guarantee
  * @param crashPoints test hook for simulating crashes; {@link CrashPoints#NONE} in production
  */
 public record StoreOptions(
     KeyValueLimits limits,
     long walSegmentBytes,
     long snapshotThresholdBytes,
+    FsyncMode fsyncMode,
     CrashPoints crashPoints) {
 
   /** Default WAL segment size: 64 MiB. */
@@ -26,6 +29,7 @@ public record StoreOptions(
 
   public StoreOptions {
     Objects.requireNonNull(limits, "limits");
+    Objects.requireNonNull(fsyncMode, "fsyncMode");
     Objects.requireNonNull(crashPoints, "crashPoints");
     if (walSegmentBytes < 1024) {
       throw new IllegalArgumentException("walSegmentBytes must be >= 1024: " + walSegmentBytes);
@@ -49,6 +53,7 @@ public record StoreOptions(
     private KeyValueLimits limits = KeyValueLimits.DEFAULT;
     private long walSegmentBytes = DEFAULT_WAL_SEGMENT_BYTES;
     private long snapshotThresholdBytes = DEFAULT_SNAPSHOT_THRESHOLD_BYTES;
+    private FsyncMode fsyncMode = FsyncMode.ALWAYS;
     private CrashPoints crashPoints = CrashPoints.NONE;
 
     private Builder() {}
@@ -69,13 +74,19 @@ public record StoreOptions(
       return this;
     }
 
+    public Builder fsyncMode(FsyncMode fsyncMode) {
+      this.fsyncMode = fsyncMode;
+      return this;
+    }
+
     public Builder crashPoints(CrashPoints crashPoints) {
       this.crashPoints = crashPoints;
       return this;
     }
 
     public StoreOptions build() {
-      return new StoreOptions(limits, walSegmentBytes, snapshotThresholdBytes, crashPoints);
+      return new StoreOptions(
+          limits, walSegmentBytes, snapshotThresholdBytes, fsyncMode, crashPoints);
     }
   }
 }
