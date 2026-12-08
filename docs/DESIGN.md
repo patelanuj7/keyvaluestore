@@ -9,24 +9,31 @@ These are the contract the whole project is built around. Each one is enforced b
 next to it.
 
 1. **Durability.** If a client received `OK` for `SET`/`DEL`, that write survives a process crash
-   (`kill -9`) at any moment. *Tests:* `DurableKvStoreTest`, `TruncateAtEveryOffsetTest`.
+   (`kill -9`) at any moment, including during snapshotting and compaction, with `fsync=always` or
+   `fsync=batch`. *Tests:* `DurableKvStoreTest`, `TruncateAtEveryOffsetTest`, `CrashPointTest`,
+   `PowerLossTest` (simulated power loss), `GroupCommitStoreTest`, and the `kill -9` crash harness.
 2. **Read-your-acknowledged-writes.** After restart, `GET` returns the value of the last
    acknowledged write to that key, or a later one that was in flight at crash time, never an older
-   one. *Tests:* `TruncateAtEveryOffsetTest`, `DurableKvStorePropertyTest`.
+   one. *Tests:* `TruncateAtEveryOffsetTest`, `DurableKvStorePropertyTest`, `PowerLossTest`,
+   `FuzzySnapshotTest`, and the crash harness.
 3. **No phantom reads of non-durable data.** A value becomes visible to readers only once it is
-   durable, so a client can never read a value that then disappears after a crash. *Enforced by
-   construction* (the map is updated after `force()`), see "Write path" below.
+   durable, so a client can never read a value that then disappears after a crash. Enforced by
+   construction (the map is updated only after `force()`; see "Write path" and "Group commit"),
+   and checked by `PowerLossTest` (a write that failed in a crash must not have been visible) and
+   by the crash harness (every value a client read must survive).
 4. **Torn-write tolerance.** A partially written record at the WAL tail is detected (length + CRC)
    and truncated on recovery. Corruption anywhere other than the tail stops startup with a clear
    error and is never silently skipped. *Tests:* `TruncateAtEveryOffsetTest`, `BitFlipTest`,
-   `RecoveryManagerTest`.
+   `RecoveryManagerTest`, and `PowerLossTest`, whose simulated crashes keep random prefixes of
+   unsynced appends (663 torn tails truncated in one run).
 5. **Atomic snapshots.** A crash during snapshotting leaves either the old snapshot or the new one,
    never a partial one. *Tests:* `CrashPointTest`, `SnapshotFileTest`,
    `RecoveryWithSnapshotTest`.
 
 **Limits.** `kill -9` tests *process* crashes: the OS page cache survives them, so on its own it
-does not prove power-loss safety. Single node only. Values are held in memory, so the dataset must
-fit in RAM.
+does not prove power-loss safety. The simulated file system (Phase 7) covers power loss under the
+POSIX contract; it cannot prove that a particular disk honours flushes. Single node only. Values
+are held in memory, so the dataset must fit in RAM.
 
 ## Phase 0: Project skeleton
 
@@ -223,7 +230,8 @@ compact
   can later be deleted as a whole file. No log rewriting is ever needed.
 - **The map copy is a consistent cut at `seq`** because writers change the map only under the
   writer lock. It is a shallow copy: stored `byte[]` values are never mutated after insertion. The
-  copy is an O(n) pause for writers; it is measured in Phase 6.
+  copy is an O(n) pause for writers; it is measured in Phase 6. *(Phase 7 moved the copy off the
+  lock, making it fuzzy but still safe to recover from; see [Snapshot pause](#snapshot-pause).)*
 - **One snapshot at a time**, on a single background thread. `snapshot()` returns a
   `CompletableFuture`; automatic snapshots are queued when the WAL has grown by
   `snapshotThresholdBytes` (default 64 MiB) since the last one, with a flag so at most one automatic
@@ -404,6 +412,90 @@ map copy under the writer lock causes 100+ ms latency spikes at 1M keys; and rec
 snapshot is a flat ~50 ms while WAL-only recovery grows linearly (3.6 s for 10M records). Group
 commit and a cheaper snapshot are the obvious next steps.
 
+## Phase 7: Group commit, power-loss simulation, snapshot pause
+
+### Group commit (`--fsync=batch`)
+
+Phase 6 showed that the write path is fsync-bound: one `force()` per write, about 1,500 writes/s,
+no matter how many clients. Group commit makes concurrent writers share an fsync.
+
+- **One commit path for every mode.** `DurableKvStore.commit(List<Write>)` runs under the writer
+  lock: assign consecutive seqs, `write()` every record, `sync()` the WAL **once**, then apply the
+  records to the map in seq order and release the lock. `fsync=always` calls it with a single write
+  on the caller's thread; `fsync=batch` calls it from a committer thread. The correctness argument
+  (nothing is applied to the map, and so nothing is visible or acknowledged, before the fsync) is
+  therefore made once and holds for both.
+- **No timer.** The committer takes the first queued write, drains whatever else is queued (up to
+  1,024), and commits it. While one fsync is in progress, new writes pile up and form the next
+  batch, so the batch size follows the load: 1 write per fsync with one client, 4 with 8 clients,
+  32.6 with 64. A fixed "wait 1 ms to collect a batch" would add latency at low load for nothing.
+- **Deletes inside a batch.** `DEL k` writes a record only if `k` exists. Within a batch, presence
+  is checked against the batch's own earlier writes first, so `SET k; DEL k` in one batch logs
+  both.
+- **Failure is all-or-nothing.** If the write or the fsync fails, every write in the batch fails
+  and the store stops accepting writes (as before: retrying an fsync after a failure is unsafe).
+- **Shutdown.** `close()` stops accepting submissions, lets the committer commit everything already
+  queued, then closes the WAL. A lock orders submissions before the stop marker, so no write can be
+  enqueued after it and wait forever.
+
+**Result:** at 64 clients, 42,271 ops/s and p99 4.1 ms, against 3,001 ops/s and p99 55 ms with
+`fsync=always`: **14× the throughput at a 13× lower p99, with the same guarantees.** At one client
+there is nothing to batch, and it matches `always`. Details in
+[BENCHMARKS.md](BENCHMARKS.md#group-commit---fsyncbatch).
+
+### Simulated file system for power loss
+
+`kill -9` cannot see a missing fsync, because the page cache survives the process (Phase 5 showed
+`fsync=never` passing). To test power loss:
+
+- **`FileIO`** is a small interface for every file operation the engine does (open, list, size,
+  delete, atomic move, directory fsync, directory lock). The WAL, snapshot, compaction and recovery
+  code call it instead of `Files`/`FileChannel`. Production uses `FileIO.real()`.
+- **`SimulatedFileSystem`** (test code) keeps, for each file, the bytes the process sees and the
+  bytes made durable by `force()`; and for each directory, its live entries and the entries made
+  durable by a directory fsync. That is the strict POSIX contract. `crash()` reverts every file and
+  directory to its durable state, optionally keeping a random prefix of an unsynced append (a torn
+  page), and kills the old process: every later call through its `FileIO` or its open channels
+  throws. `crashAtMutation(n)` cuts power at the n-th mutating call.
+- **`PowerLossTest`** runs random writes, deletes and snapshots (with compaction) on 1 KiB segments,
+  cuts power at a random file operation, sometimes again in the middle of recovery, and after
+  every restart checks each key against a model: it must hold the last acknowledged value, or the
+  value of the single write that was in flight. It also checks that a write that failed because of
+  the crash was never visible. 400 seeds × 6 power losses, for `fsync=always` and `fsync=batch`.
+- **Controls that must fail.** The same test with directory fsyncs removed (a `FileIO` decorator)
+  loses acknowledged writes in all 400 seeds, and with `fsync=never` in 398 of 400. Both would pass
+  the `kill -9` harness.
+
+Simplifications, stated in the class: directories themselves are durable as soon as they are
+created, unsynced data is lost or kept as a prefix but never reordered within a file, and metadata
+other than the size is not modelled.
+
+### Snapshot pause
+
+The snapshot copied the whole map under the writer lock: an O(n) stall for every writer, visible as
+100–130 ms latency spikes at 1M keys. Now only the WAL roll happens under the lock, and the map is
+copied while writers continue.
+
+The copy is therefore **fuzzy**: a key may hold its value as of the snapshot's `lastSeq` or of a
+later write. That is safe because:
+
+1. recovery replays every WAL record after `lastSeq` on top of the snapshot;
+2. each record sets or deletes its key's *whole* value, so re-applying a write that the copy
+   already contains changes nothing (the records are idempotent), and the last record for a key
+   always wins;
+3. every value in the map is already durable in the WAL (the map is updated only after the fsync),
+   so the records needed to fix up the copy always exist, and compaction never deletes the segment
+   after the newest snapshot.
+
+ZooKeeper's fuzzy snapshots rely on the same property. `FuzzySnapshotTest` takes 20 snapshots under
+8 concurrent writers on the simulated file system, cuts the power and compares the recovered state
+with the acknowledged one; `PowerLossTest` and the crash harness cover it too.
+
+**Result:** at 1M keys and 20,000 ops/s, p99 dropped from 76.7 ms to 11.1 ms and the worst pause
+from 130 ms to 33 ms. The remaining 20–33 ms spikes, about one per snapshot, are not attributed
+yet; allocating a 1M-entry `HashMap` copy suggests GC, which a GC log would confirm. A
+copy-on-write or versioned map would remove the copy entirely, at the cost of a slower write path.
+
 ## Interview questions
 
 ### Phase 0
@@ -577,4 +669,36 @@ fixed-rate result was impossible (a 5 ms median on an idle server), and the caus
 generator's own sleeping on Windows. I measured `parkNanos` directly, fixed it, discarded the run
 and documented it. Checking that results are physically plausible (here: throughput × write
 fraction = fsync rate) catches most such bugs.
+
+### Phase 7
+
+**How does group commit keep the guarantees of fsync-per-write?** Both modes use the same commit
+function: under the writer lock it logs the batch, fsyncs once, and only then applies the batch to
+the map and completes the writers' futures. Nothing is acknowledged or visible before its fsync
+returns, whether the batch has one write or a thousand. If the fsync fails, every write in the
+batch fails and the store stops taking writes.
+
+**Why not wait a millisecond to gather a bigger batch?** Because the fsync itself is the wait.
+While one batch is being forced, the next one fills up in the queue. With one client that gives
+batches of one and no added latency; with 64 clients it gave 32.6 writes per fsync. A timer would
+only add latency at low load.
+
+**What can a simulated file system catch that `kill -9` can't?** Anything that depends on what
+reaches the disk rather than the kernel: a missing `fsync`, a missing directory `fsync` after
+creating or renaming a file, or a torn page at the end of a log. Removing the directory fsyncs
+makes the store lose acknowledged writes in every one of 400 simulated runs, yet it would pass
+every `kill -9` test, because the page cache and the directory cache both survive a process
+crash.
+
+**Is it safe that a snapshot contains writes newer than its sequence number?** Yes, here. Recovery
+replays every record after the snapshot's seq, each record overwrites or deletes a key's whole
+value (no increments or appends), and every value in the map is already in the WAL. So for every
+key, the last write wins whether or not the snapshot already had it. With non-idempotent
+operations, such as `INCR`, a fuzzy snapshot would double-apply and would need a consistent
+point-in-time copy instead.
+
+**Why test the tests?** A durability test that never fails proves nothing. Each checker here has a
+control that must fail: the crash harness against a deliberately buffered WAL, and the power-loss
+test against a store with no directory fsyncs and with `fsync=never`. They are part of the build,
+so if a checker silently stops detecting anything, CI goes red.
 

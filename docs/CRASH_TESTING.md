@@ -10,15 +10,22 @@ Measured on the machine below. All numbers come from the runs listed here, with 
 
 | Run | Iterations | Acknowledged writes verified | Reads checked | Violations | Recovery mean / p99 / max |
 |---|---|---|---|---|---|
-| Default server (`--fsync=always`) | 500 | 697,462 | 314,539 | **0** | 70.1 / 150 / 165 ms |
+| v1.1, group commit (`--fsync=batch`) | 500 | 2,191,820 | 984,154 | **0** | 71.6 / 156 / 299 ms |
+| v1.1, default server (`--fsync=always`) | 500 | 720,875 | 327,440 | **0** | 67.6 / 146 / 173 ms |
+| v1.0, default server (`--fsync=always`) | 500 | 697,462 | 314,539 | **0** | 70.1 / 150 / 165 ms |
 | Deliberately broken (`--unsafe-buffered-wal`), seed 2 | stopped at 1 | n/a | n/a | **127** (all detected) | n/a |
 | Deliberately broken (`--unsafe-buffered-wal`), seed 3 | stopped at 2 | n/a | n/a | **135** (all detected) | n/a |
 | `--fsync=never` | 50 | 499,005 | 223,963 | 0 (see "What `kill -9` cannot see") | 78.8 / 141 / 141 ms |
 
-In the 500-iteration run, 496 recoveries started from a snapshot, the whole run took 13 min 14 s,
-and the average time from process start to `READY` (JVM start-up included) was 434 ms.
+The v1.1 runs were made on the final code (group commit, `FileIO`, snapshots copied off the
+writer lock), because those changes touch the write and snapshot paths the harness exercises.
+Group commit acknowledged three times as many writes in the same time, all verified. In each
+500-iteration run, 496–499 recoveries started from a snapshot; each run took 13–14 minutes, and the
+average time from process start to `READY` (JVM start-up included) was 434–440 ms.
 
 ```
+./gradlew :harness:run --args="--iterations 500 --seed 20261208 --work-dir build/crash-harness-500-batch --server-arg --fsync=batch"
+./gradlew :harness:run --args="--iterations 500 --seed 20261209 --work-dir build/crash-harness-500-always"
 ./gradlew :harness:run --args="--iterations 500 --seed 20261207 --work-dir build/crash-harness-500"
 ./gradlew :harness:run --args="--iterations 20 --seed 2 --server-arg --unsafe-buffered-wal"
 ./gradlew :harness:run --args="--iterations 10 --seed 3 --server-arg --unsafe-buffered-wal --expect-violation"
@@ -130,5 +137,51 @@ reached the disk. That recovery path is therefore covered by `TruncateAtEveryOff
   acknowledged state, hundreds of times, with snapshots and compaction running constantly.
 
 **What it does not prove:** power-loss safety, which depends on `fsync`, directory `fsync` and the
-disk honouring flushes. The simulated file system in Phase 7, which discards everything that was not
-fsynced, is what tests that, along with the exhaustive truncation tests.
+disk honouring flushes. The simulated file system below tests that, along with the exhaustive
+truncation tests.
+
+## Power-loss simulation
+
+`PowerLossTest` runs the real storage engine on `SimulatedFileSystem`, an in-memory file system
+that tracks what a power loss would keep (see [DESIGN.md](DESIGN.md#simulated-file-system-for-power-loss)):
+
+- each file's bytes are durable only up to its last `force()`;
+- each directory entry (a file created, renamed or deleted) is durable only after an fsync of the
+  directory, which is the strict POSIX rule;
+- a crash reverts everything else, optionally keeping a random prefix of data appended since the
+  last `force()`, as when only some dirty pages reached the disk (a torn write);
+- the crashed "process" is dead: every later call through its file handles fails.
+
+Each run: random `SET`/`DEL` on 20 keys and explicit snapshots (with compaction) on 1 KiB WAL
+segments; power is cut at a random one of the next 400 file-system mutations (a write, force,
+truncate, create, rename, delete or directory fsync), and in one restart in five, again within the
+first few mutations of recovery. After each restart every key must hold its last acknowledged value
+or the value of the one write in flight; a write that failed in the crash must not have been
+visible before it. 400 seeds × 6 power losses per configuration, in 1–10 s per configuration, as part of
+`./gradlew build` on every platform (the simulation does not depend on the OS).
+
+| Configuration | Acknowledged writes | Power losses (during recovery / during a snapshot) | Recoveries from a snapshot | Torn tails truncated | Seeds with violations |
+|---|---:|---:|---:|---:|---:|
+| `fsync=always` | 136,157 | 2,400 (103 / 618) | 1,840 | 663 | **0** |
+| `fsync=batch` | 136,157 | 2,400 (103 / 618) | 1,840 | 663 | **0** |
+| Control: directory fsyncs removed | 26,127 | 525 | 0 | 0 | **400 of 400** |
+| Control: `fsync=never` | 67,912 | 834 | 347 | 0 | **398 of 400** |
+
+(`always` and `batch` see identical sequences because the test is single-threaded and seeded, so a
+batch always holds one write; concurrent group commit is covered by `GroupCommitStoreTest`,
+`FuzzySnapshotTest` and the crash harness.) The counts are printed by the test; run
+`./gradlew :test --tests '*PowerLossTest' -i` to see them.
+
+**Both controls are bugs that `kill -9` cannot see.** With directory fsyncs removed, a newly created
+WAL segment or a renamed snapshot simply vanishes at the next power loss, taking acknowledged writes
+with it; with `fsync=never`, the tail of the log does. The crash harness passes `fsync=never` (see
+above), and would pass a store without directory fsyncs, because the kernel's page cache and
+directory cache survive a process kill. The build fails if either control ever stops detecting
+violations.
+
+**What this does and does not prove.** It shows that the engine issues the right fsyncs, in the
+right order, for every crash point the random schedule reaches, under the POSIX durability
+contract. It does not show that a real disk honours `fsync` (some consumer drives acknowledge
+flushes they have only cached), and its model is simpler than a real file system: directories are
+durable as soon as they are created, and unsynced data within a file is lost or kept as a prefix
+but never reordered.
