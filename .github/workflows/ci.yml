@@ -25,6 +25,12 @@ jobs:
       - name: Crash harness (25 kill -9 cycles)
         run: ./gradlew :harness:run --console=plain --args="--iterations 25 --seed ${{ github.run_id }}"
 
+      - name: Crash harness with group commit (25 kill -9 cycles)
+        run: >
+          ./gradlew :harness:run --console=plain
+          --args="--iterations 25 --seed ${{ github.run_id }} --work-dir build/crash-harness-batch
+          --server-arg --fsync=batch"
+
       - name: Crash harness detects a deliberately broken server
         run: >
           ./gradlew :harness:run --console=plain
@@ -38,5 +44,5 @@ jobs:
           name: test-reports
           path: |
             **/build/reports/tests/
-            harness/build/crash-harness/violation-report.txt
-            harness/build/crash-harness/logs/
+            harness/build/crash-harness*/violation-report.txt
+            harness/build/crash-harness*/logs/
