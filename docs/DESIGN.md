@@ -377,6 +377,33 @@ and no run ever produced a torn tail. Both follow from the same fact: the page c
 process kill, so `kill -9` cannot observe missing fsyncs or torn pages. I report that rather than
 claim power-loss safety from these runs.
 
+## Phase 6: Benchmarks
+
+The `bench` module has a load generator and a recovery benchmark; methods, tables and analysis are
+in [BENCHMARKS.md](BENCHMARKS.md). The decisions:
+
+- **The server runs in its own JVM.** The load generator starts it with `--spawn-server`, so the
+  two do not share a heap, GC pauses or JIT warm-up. They do share the laptop's CPU, which the
+  write-up states.
+- **HdrHistogram, and two loop modes.** Closed-loop clients find maximum throughput but suffer from
+  coordinated omission: during a stall they stop sending, so the stall is under-reported. The
+  fixed-rate mode measures from each request's *intended* start time instead; the snapshot-pause
+  experiment uses it.
+- **The generator was tested against itself.** The first fixed-rate run showed a 5 ms median on an
+  idle server. `parkNanos` on Windows sleeps a full 15.6 ms timer tick, so requests went out in
+  bursts and were charged for the generator's oversleep. Clients now spin for short waits. A
+  benchmark tool that measures itself is the easiest way to publish wrong numbers.
+- **Zipfian keys** use the YCSB generator (Gray et al.), θ = 0.99. In this design they change
+  nothing, which is itself a result: there is no per-key contention to make worse.
+- **Every row is reproducible.** `bench/run-benchmarks.sh` runs each experiment and appends to the
+  CSVs in `bench/results/`; the machine and the exact settings are recorded next to each table.
+
+**What the numbers showed:** the write path is fsync-bound (about 1,500 writes/s with
+`fsync=always`, flat from 1 to 64 clients, against 47,755 ops/s without fsync); the snapshot's
+map copy under the writer lock causes 100+ ms latency spikes at 1M keys; and recovery with a
+snapshot is a flat ~50 ms while WAL-only recovery grows linearly (3.6 s for 10M records). Group
+commit and a cheaper snapshot are the obvious next steps.
+
 ## Interview questions
 
 ### Phase 0
@@ -519,3 +546,35 @@ and not only lost acknowledgements.
 **Why run the server as a separate process rather than simulate the crash in-process?** An
 in-process crash still runs `finally` blocks, shutdown hooks and stream flushes, which can hide
 exactly the bugs you are looking for. `SIGKILL` and `TerminateProcess` run nothing.
+
+### Phase 6
+
+**What is coordinated omission, and how did you avoid it?** A closed-loop client waits for each
+reply before sending the next request, so when the server stalls for 100 ms, the client simply
+sends nothing, and the 100 ms of requests that real users would have queued are never measured.
+The fixed-rate mode gives each request an intended start time on a fixed schedule and measures
+latency from that time, so a stall is charged to every request that should have been sent during
+it.
+
+**Why doesn't throughput grow with more clients when fsync is on?** Every write holds the writer
+lock across its own fsync, so writes are fully serialized at one fsync each, about 0.66 ms on this
+drive. Extra clients only lengthen the queue: p99 grows from 0.9 ms to 76 ms between 1 and 64
+clients while throughput stays at ~3,000 ops/s. That is the textbook case for group commit.
+
+**Why did a 95%-read workload only reach 27k ops/s when reads are lock-free?** Because the clients
+are closed-loop: each one blocks on its occasional write, and the writes are serialized at the
+fsync rate. 27,492 × 5% is ~1,375 writes/s, the same fsync-bound write rate as the 50/50 run. So
+total throughput ≈ fsync rate ÷ write fraction.
+
+**How would you make recovery faster than 3.6 s for 10M records?** Snapshot more often: with a
+recent snapshot, recovery was ~50 ms regardless of history, because it replays only the records
+after it. Beyond that: read segments with large sequential reads (already done), parallelize CRC
+checking across segments, or keep data on disk (an LSM tree) so that recovery only rebuilds the
+memtable.
+
+**How do you know your benchmark tool is right?** I don't trust it by default. Its first
+fixed-rate result was impossible (a 5 ms median on an idle server), and the cause was the
+generator's own sleeping on Windows. I measured `parkNanos` directly, fixed it, discarded the run
+and documented it. Checking that results are physically plausible (here: throughput × write
+fraction = fsync rate) catches most such bugs.
+

@@ -9,8 +9,8 @@ acknowledged writes are never lost.
 **Survives 500 `kill -9` crash cycles with 0 lost acknowledged writes** (697,462 writes verified,
 recovery p99 150 ms; [details](docs/CRASH_TESTING.md)).
 
-> **Status:** work in progress. The durable store (WAL, crash recovery, snapshots and log
-> compaction) and the TCP server are done; see [docs/DESIGN.md](docs/DESIGN.md).
+> **Status:** v1.0: durable single node, server, crash harness and benchmarks. Group commit and
+> power-loss simulation are next; see [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Guarantees
 
@@ -56,6 +56,13 @@ Run the crash harness (it builds and launches the server itself):
 ./gradlew :harness:run --args="--iterations 10 --server-arg --unsafe-buffered-wal --expect-violation"
 ```
 
+Run the benchmarks (each run starts its own server; see [docs/BENCHMARKS.md](docs/BENCHMARKS.md)):
+
+```sh
+bench/run-benchmarks.sh throughput always never
+./gradlew :bench:run --args="--spawn-server --clients 8 --read-ratio 0.5 --duration-s 10 --preload"
+```
+
 The protocol is described in [docs/PROTOCOL.md](docs/PROTOCOL.md). Server options:
 
 | Flag | Default | |
@@ -66,6 +73,19 @@ The protocol is described in [docs/PROTOCOL.md](docs/PROTOCOL.md). Server option
 | `--queue` | 0 | connections that may wait for a worker before `ERR server busy` |
 | `--fsync` | `always` | `never` is for benchmarks only and loses data on power failure |
 | `--snapshot-threshold-bytes` | 64 MiB | WAL growth that triggers a background snapshot |
+
+## Results
+
+Laptop numbers (Ryzen 7 5800U, NVMe SSD, Windows 10); methods and caveats in
+[BENCHMARKS.md](docs/BENCHMARKS.md) and [CRASH_TESTING.md](docs/CRASH_TESTING.md).
+
+| | |
+|---|---|
+| `kill -9` crash cycles | 500, **0 lost acknowledged writes** (697,462 verified) |
+| Throughput, 50% writes, `fsync=always` | ~3,000 ops/s at 1–64 clients (fsync-bound) |
+| Throughput, 50% writes, `fsync=never` | 47,755 ops/s at 64 clients |
+| Throughput, 95% reads, `fsync=always`, 8 clients | 27,492 ops/s, p99 4.5 ms |
+| Recovery, 10M-record WAL / with a snapshot | 3.6 s / ~50 ms |
 
 ## License
 

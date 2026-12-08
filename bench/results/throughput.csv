@@ -1,0 +1,7 @@
+label,clients,read_ratio,distribution,keys,value_size,target_rate,seconds,ops,ops_per_sec,p50_us,p99_us,p999_us,max_us,errors,snapshots,server_args
+fsync-always-c1,1,0.50,uniform,100000,100,0,30,74676,2489,623,931,1378,13367,0,0,"--fsync=always"
+fsync-always-c8,8,0.50,uniform,100000,100,0,30,90931,3031,178,6671,31823,50335,0,0,"--fsync=always"
+fsync-always-c64,64,0.50,uniform,100000,100,0,30,90519,3017,252,76351,118655,124799,0,0,"--fsync=always"
+fsync-never-c1,1,0.50,uniform,100000,100,0,30,351077,11703,83,173,281,8247,0,0,"--fsync=never"
+fsync-never-c8,8,0.50,uniform,100000,100,0,30,1303207,43440,168,412,590,41471,0,1,"--fsync=never"
+fsync-never-c64,64,0.50,uniform,100000,100,0,30,1432648,47755,209,4759,7095,39839,0,1,"--fsync=never"

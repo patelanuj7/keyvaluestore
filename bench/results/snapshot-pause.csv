@@ -1,0 +1,2 @@
+label,clients,read_ratio,distribution,keys,value_size,target_rate,seconds,ops,ops_per_sec,p50_us,p99_us,p999_us,max_us,errors,snapshots,server_args
+snapshot-pause-v1.0.0,4,0.50,uniform,1000000,100,20000,60,1200278,20005,91,75583,122559,144255,0,6,"--fsync=never --snapshot-threshold-bytes=16777216"

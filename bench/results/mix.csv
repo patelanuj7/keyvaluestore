@@ -1,0 +1,5 @@
+label,clients,read_ratio,distribution,keys,value_size,target_rate,seconds,ops,ops_per_sec,p50_us,p99_us,p999_us,max_us,errors,snapshots,server_args
+mix-r0.95-uniform,8,0.95,uniform,100000,100,0,30,824768,27492,109,4499,5583,26943,0,0,"--fsync=always"
+mix-r0.95-zipfian,8,0.95,zipfian,100000,100,0,30,817910,27264,112,4351,5803,47935,0,0,"--fsync=always"
+mix-r0.5-uniform,8,0.50,uniform,100000,100,0,30,91306,3044,182,6587,31407,50591,0,0,"--fsync=always"
+mix-r0.5-zipfian,8,0.50,zipfian,100000,100,0,30,91218,3041,218,7079,29135,50527,0,0,"--fsync=always"
