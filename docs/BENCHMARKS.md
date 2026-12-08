@@ -16,6 +16,7 @@ almost everything in the write path, and it varies by an order of magnitude betw
 
 ```sh
 bench/run-benchmarks.sh throughput always never   # experiment 1
+bench/run-benchmarks.sh throughput batch always   # group commit (v1.1)
 bench/run-benchmarks.sh mix                       # experiment 2
 bench/run-benchmarks.sh snapshot-pause            # experiment 3
 bench/run-benchmarks.sh recovery                  # experiment 4
@@ -71,7 +72,33 @@ wait for anyone.
 
 **Without fsync, the same code is 4–16× faster** and scales to about 8 clients, after which the
 laptop's cores (shared with the load generator) are the limit. That gap is the price of durability,
-and it is what group commit (planned next) attacks.
+and it is what group commit attacks (next section).
+
+### Group commit (`--fsync=batch`)
+
+Added in v1.1. Same workload, run on the v1.1 code; `always` was re-run alongside so the two are
+measured under the same conditions. "Writes per fsync" comes from the server's `seq` and
+`wal_syncs` counters.
+
+| fsync | Clients | ops/s | p50 | p99 | p99.9 | max | Writes per fsync |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| always | 1 | 2,391 | 0.63 ms | 1.02 ms | 4.64 ms | 16.1 ms | 1.0 |
+| always | 8 | 3,064 | 0.18 ms | 6.08 ms | 26.8 ms | 46.0 ms | 1.0 |
+| always | 64 | 3,001 | 0.30 ms | 55.0 ms | 124.5 ms | 133.0 ms | 1.0 |
+| **batch** | 1 | 2,434 | 0.64 ms | 0.97 ms | 1.25 ms | 9.2 ms | 1.0 |
+| **batch** | 8 | **11,303** | 0.42 ms | 1.69 ms | 3.42 ms | 10.4 ms | 4.0 |
+| **batch** | 64 | **42,271** | 1.55 ms | 4.06 ms | 7.80 ms | 16.9 ms | 32.6 |
+
+([`throughput-group-commit.csv`](../bench/results/throughput-group-commit.csv))
+
+- **At 64 clients, group commit gives 14× the throughput and a 13× lower p99** than `always`, with
+  the same durability guarantee, and reaches 89% of `fsync=never` (47,755 ops/s), which has none.
+- **The batch size adapts by itself:** with one client there is never anything else in the queue,
+  so it is one write per fsync and performs like `always`; with 64 clients, about 33 writes
+  arrive during each fsync and share the next one.
+- **The median rises** (0.3 ms → 1.55 ms at 64 clients) because a read now competes with many more
+  writes in flight, but the tail collapses: no write waits behind 63 others' fsyncs any more.
+- The `always` re-run matches the v1.0 numbers above to within 4% in throughput.
 
 ## 2. Read-heavy vs write-heavy
 
@@ -116,6 +143,27 @@ up. Writing the file and compaction run off the lock and do not show up. In clos
 same stall would have been nearly invisible (a few slow requests), which is why this experiment
 uses a fixed rate.
 
+### After: copying the map without the lock (v1.1)
+
+v1.1 copies the map *after* releasing the writer lock (a "fuzzy" snapshot, made safe by WAL
+replay; see [DESIGN.md](DESIGN.md#snapshot-pause)). To isolate that change, both rows below were
+run on the same build, with and without it:
+
+| Snapshot copy | p50 | p99 | p99.9 | max | Worst one-second p99 |
+|---|---:|---:|---:|---:|---:|
+| under the writer lock | 0.10 ms | 76.7 ms | 119.3 ms | 129.9 ms | 126.9 ms |
+| **off the lock (fuzzy)** | 0.10 ms | **11.1 ms** | **27.1 ms** | **33.4 ms** | 32.3 ms |
+
+([`snapshot-pause.csv`](../bench/results/snapshot-pause.csv), rows `snapshot-pause-baseline` and
+`snapshot-pause-fuzzy`; timelines in
+[`snapshot-pause-baseline-timeline.csv`](../bench/results/snapshot-pause-baseline-timeline.csv) and
+[`snapshot-pause-fuzzy-timeline.csv`](../bench/results/snapshot-pause-fuzzy-timeline.csv))
+
+The 100–130 ms stalls are gone; p99 drops 7×. About once per snapshot there is still a second
+with a 20–33 ms p99. I have not attributed it yet: the copy allocates a 1M-entry `HashMap` (tens
+of MB) and the snapshot thread competes for CPU, so GC is the first suspect, which a GC log would
+confirm or rule out. Removing the copy altogether would need a copy-on-write or versioned map.
+
 ## 4. Recovery time vs log size
 
 Time for `DurableKvStore.open` to recover, median of 5 opens (min–max in brackets). 100,000
@@ -147,6 +195,8 @@ harness measured 434 ms on average ([CRASH_TESTING.md](CRASH_TESTING.md#results)
 ## What these numbers say
 
 - The write path is **fsync-bound**. Everything else (parsing, the map, the WAL encoding) is cheap
-  next to one `force()`, so the only big lever is to fsync less often per write: group commit.
-- The snapshot's O(n) copy under the writer lock is a **visible tail-latency problem** at 1M keys.
+  next to one `force()`, so the big lever is to fsync less often per write. Group commit does that
+  and gets 14× more throughput at 64 clients without giving up durability.
+- The snapshot's O(n) copy under the writer lock was a **visible tail-latency problem** at 1M keys
+  (100+ ms stalls). Copying off the lock cut the worst pause from 130 ms to 33 ms.
 - Recovery is fast as long as snapshots keep the replayed log short, which the size trigger does.
